@@ -1141,31 +1141,54 @@ static int rgb_bright(uint32_t c) {
     return r + g + b;
 }
 
-/* Detect Theme Park's 320x200 main menu screen without touching guest memory:
- * state word 0x4C6652 == 0, white left logo half, black right logo half, and
- * uniform olive-green panel area below "F6  QUIT TO DOS". */
-static int is_original_main_menu(const uint32_t* px, int w, int h) {
-    if (w != 320 || h != 200 || net_n) return 0;
-    if (*(uint16_t*)dos32_mem(0x4C6652) != 0) return 0;
-    /* Sample white left of logo box, black right of logo box, olive panel below F6. */
-    if (rgb_bright(px[20 * 320 + 62]) < 600) return 0;
-    if (rgb_bright(px[20 * 320 + 250]) > 90) return 0;
-    uint32_t panel = px[148 * 320 + 160];
-    int pr = (panel >> 16) & 0xFF, pg = (panel >> 8) & 0xFF, pb = panel & 0xFF;
-    if (!(pg > pr && pg > pb + 40 && pr > 70 && pg > 100)) return 0;
+static int rgb_olive(uint32_t c) {
+    int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+    return g > r && g > b + 50 && r > 70 && g > 100;
+}
+
+static void draw_text_scaled(uint32_t* px, int w, int h, int x, int y, const char* s, uint32_t c, int scale) {
+    for (; *s; s++, x += 6 * scale) draw_char(px, w, h, x, y, *s, c, scale);
+}
+
+/* Detect Theme Park's main menu screen visually (320x200 or doubled 640x400/640x480)
+ * without relying on guest state words: white left / black right lower logo band
+ * (y=47), copyright line directly under the logo (y=58), and open olive panel above
+ * F1 (y=74) and below "F6  QUIT TO DOS" (y=144). Multi-point sampling resists cursor
+ * occlusion and rejects title, name-prompt, park, and dialog screens. */
+static int is_original_main_menu(const uint32_t* px, int w, int h, int* out_scale) {
+    int s = (w == 320 && h == 200) ? 1 : (w == 640 && (h == 400 || h == 480)) ? 2 : 0;
+    if (!s || net_n) return 0;
+    int wk = 0, bk = 0, bot = 0, top = 0, copy_w = 0;
+    static const int lx[3] = { 70, 100, 130 };
+    static const int rx[3] = { 185, 215, 245 };
+    static const int px3[3] = { 100, 160, 220 };
+    for (int i = 0; i < 3; i++) {
+        if (rgb_bright(px[(47 * s) * w + lx[i] * s]) >= 500) wk++;
+        if (rgb_bright(px[(47 * s) * w + rx[i] * s]) <= 120) bk++;
+        if (rgb_olive(px[(144 * s) * w + px3[i] * s])) bot++;
+        if (rgb_olive(px[(74 * s) * w + px3[i] * s])) top++;
+    }
+    if (wk < 2 || bk < 2 || bot < 2 || top < 2) return 0;
+    for (int x = 90; x <= 230; x++)
+        if (rgb_bright(px[(58 * s) * w + x * s]) >= 500) copy_w++;
+    if (copy_w < 20) return 0;
+    *out_scale = s;
     return 1;
 }
 
 void lobby_overlay_main_menu(uint32_t* px, int w, int h) {
-    main_menu_visible = is_original_main_menu(px, w, h);
+    int s = 1;
+    main_menu_visible = is_original_main_menu(px, w, h, &s);
     if (!main_menu_visible) { main_menu_hover = 0; return; }
     int gx = *(uint16_t*)dos32_mem(0x4AECAC);
     int gy = *(uint16_t*)dos32_mem(0x4AECAE);
     if (gx >= 320) gx /= 2;   /* 640x400 mouse range -> 320x200 */
     if (gy >= 200) gy /= 2;
-    main_menu_hover = (gx >= 86 && gx <= 232 && gy >= 133 && gy <= 144);
-    uint32_t col = main_menu_hover ? COL_TEXT_HOT : COL_TEXT_DIM;
-    draw_text(px, w, h, 89, 136, "F7  MULTIPLAYER", col);
+    main_menu_hover = (gx >= 86 && gx <= 232 && gy >= 131 && gy <= 141);
+    uint32_t col = main_menu_hover ? COL_TEXT_HOT : 0x00608C00u;
+    /* Align directly under F1..F6 (key at x=90, label at x=114, 8px below F6 at y=125). */
+    draw_text_scaled(px, w, h, 90 * s, 133 * s, "F7", col, s);
+    draw_text_scaled(px, w, h, 114 * s, 133 * s, "MULTIPLAYER", col, s);
 }
 
 /* ---- input handling (set-1 scancodes + relative mouse) --------------------- */
