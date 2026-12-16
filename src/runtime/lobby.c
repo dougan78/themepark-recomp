@@ -176,17 +176,24 @@ static void set_status(const char* msg, int is_err) {
     status_err = is_err;
 }
 
+static int last_synced_port = -1;
+
 static void load_prefs(void) {
     static int loaded;
-    if (loaded) return;
-    loaded = 1;
-    present_ini_get("net", "name", "PLAYER 1", player_name, (int)sizeof player_name);
-    if (!player_name[0]) snprintf(player_name, sizeof player_name, "PLAYER 1");
-    present_ini_get("net", "join", "127.0.0.1", join_addr, (int)sizeof join_addr);
-    int p = present_ini_int("net", "port", net_port > 0 ? net_port : 7790);
-    if (p < 1 || p > 65535) p = 7790;
-    net_port = p;
-    snprintf(port_str, sizeof port_str, "%d", net_port);
+    if (!loaded) {
+        loaded = 1;
+        present_ini_get("net", "name", "PLAYER 1", player_name, (int)sizeof player_name);
+        if (!player_name[0]) snprintf(player_name, sizeof player_name, "PLAYER 1");
+        present_ini_get("net", "join", "127.0.0.1", join_addr, (int)sizeof join_addr);
+        int p = present_ini_int("net", "port", net_port > 0 ? net_port : 7790);
+        if (p < 1 || p > 65535) p = 7790;
+        net_port = p;
+        snprintf(port_str, sizeof port_str, "%d", net_port);
+        last_synced_port = net_port;
+    } else if (net_port > 0 && net_port <= 65535 && net_port != last_synced_port) {
+        snprintf(port_str, sizeof port_str, "%d", net_port);
+        last_synced_port = net_port;
+    }
 }
 
 static void save_prefs(void) {
@@ -195,6 +202,7 @@ static void save_prefs(void) {
     int p = atoi(port_str);
     if (p >= 1 && p <= 65535) {
         net_port = p;
+        last_synced_port = p;
         present_ini_set_int("net", "port", net_port);
     }
 }
@@ -254,6 +262,7 @@ static int start_hosting(void) {
             srv_sock = s;
             net_port = port;
             snprintf(port_str, sizeof port_str, "%d", net_port);
+            last_synced_port = net_port;
             break;
         }
         closesocket(s);
