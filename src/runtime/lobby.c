@@ -100,6 +100,7 @@ static int main_menu_hover;   /* cursor over F7 MULTIPLAYER on the original main
 static char player_name[16] = "PLAYER 1";
 static char join_addr[64]   = "127.0.0.1";
 static char port_str[8]     = "7790";
+static char host_ip[32]     = "";
 static char status_msg[96]  = "";
 static int  status_err;
 
@@ -237,10 +238,32 @@ static void host_broadcast_state(void) {
     }
 }
 
+static void detect_lan_ip(char* out, size_t cap) {
+    out[0] = 0;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s == INVALID_SOCKET) return;
+    struct sockaddr_in dst, local;
+    memset(&dst, 0, sizeof dst);
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(53);
+    inet_pton(AF_INET, "8.8.8.8", &dst.sin_addr);
+    socklen_t len = sizeof local;
+    if (connect(s, (struct sockaddr*)&dst, sizeof dst) == 0 &&
+        getsockname(s, (struct sockaddr*)&local, &len) == 0) {
+        char buf[32] = "";
+        if (inet_ntop(AF_INET, &local.sin_addr, buf, sizeof buf) &&
+            strncmp(buf, "127.", 4) != 0 && strcmp(buf, "0.0.0.0") != 0) {
+            snprintf(out, cap, "%s", buf);
+        }
+    }
+    closesocket(s);
+}
+
 static int start_hosting(void) {
     net_init_once();
     lobby_net_reset();
     save_prefs();
+    detect_lan_ip(host_ip, sizeof host_ip);
 
     int want = net_port > 0 ? net_port : 7790;
     int port = want;
@@ -905,8 +928,12 @@ void lobby_draw(uint32_t* px, int* w, int* h) {
                     in_rect(mx, my, r_join_back) || (focus_field < 0 && sel == 1), 0);
     } else if (screen == SCR_LOBBY) {
         char hdr[48];
-        if (is_host) snprintf(hdr, sizeof hdr, "HOST PORT %d   PLAYERS %d/4", net_port, active_player_count());
-        else snprintf(hdr, sizeof hdr, "JOINED   PLAYERS %d/4", active_player_count());
+        if (is_host && host_ip[0])
+            snprintf(hdr, sizeof hdr, "HOST %s:%d  %d/4", host_ip, net_port, active_player_count());
+        else if (is_host)
+            snprintf(hdr, sizeof hdr, "HOST PORT %d   PLAYERS %d/4", net_port, active_player_count());
+        else
+            snprintf(hdr, sizeof hdr, "JOINED   PLAYERS %d/4", active_player_count());
         draw_text_center(px, 320, 200, 160, 56, hdr, COL_YELLOW, 1);
 
         /* 4 player slots */
