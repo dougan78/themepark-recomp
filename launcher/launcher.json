@@ -1,6 +1,6 @@
 {
   "title": "Theme Park",
-  "repo": "sp00nznet/themepark-recomp",
+  "repo": "dougan78/themepark-recomp",
   "accent": "#3c9a2e",
   "note": {
     "windows": "The first build takes 15 to 30 minutes and about 2 GB. Python, LLVM, CMake, Ninja and the Visual Studio Build Tools (about 3 GB) are installed if they are missing; Windows asks for permission once. Works with GOG's release (installed, or its offline installer) and the 1994 CD.",

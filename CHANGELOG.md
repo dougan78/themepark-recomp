@@ -5,6 +5,16 @@ versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-16
+
+### Added
+- **In-game Theme Park–styled multiplayer menu and 4-player LAN lobby** (`src/runtime/lobby.c`, `src/runtime/lobby.h`):
+  - Accessible from the main menu via **F7 MULTIPLAYER** (clickable or F7 anytime outside a network game), from F10 -> *Network game* -> *Multiplayer lobby*, or with `--lobby`.
+  - Lets up to 4 players join a lobby (P1–P4 slots with names, ready status, and host Modern Rules toggle) and launches everyone together in the same window without CLI flags or restarting the executable.
+  - **UDP LAN auto-discovery** (UDP port 7791): hosts broadcast open lobbies on the local network and show their LAN IP:port in the lobby header; joiners see open LAN lobbies on the Join screen and click once to connect (with manual IP:port entry preserved for non-LAN play).
+  - Seamless socket handoff (`net_adopt_lobby`) with dynamic 2–4 player slot compaction when players leave before Start.
+- **Automated lobby test suite** (`tools/lobbycheck.py`): covers full-lobby rejection, mid-lobby disconnect & slot compaction, host cancel recovery, busy-port fallback, ready toggle launch, and UDP LAN discovery.
+
 ### Changed
 - The window is pcrecomp's shared presenter (`runtime/present`, pcrecomp#213)
   in place of this repo's own copy: the same keys, menu, scaling and
