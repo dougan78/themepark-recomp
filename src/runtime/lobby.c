@@ -50,7 +50,26 @@ volatile int lobby_start_on_boot;
 
 /* ---- lobby wire protocol --------------------------------------------------- */
 
-#define LOBBY_MAGIC 0x4C4E5054u   /* "TPNL": Theme Park Net Lobby */
+#define LOBBY_MAGIC        0x4C4E5054u   /* "TPNL": Theme Park Net Lobby */
+#define LOBBY_BEACON_MAGIC 0x424E5054u   /* "TPNB": Theme Park Net Beacon (UDP LAN discovery) */
+#define LOBBY_BEACON_PORT  7791
+
+typedef struct {
+    uint32_t magic;
+    uint16_t port;
+    uint8_t  count;
+    uint8_t  max_players;
+    char     host_name[16];
+} lobby_beacon_t;
+
+typedef struct {
+    char     ip[32];
+    uint16_t port;
+    uint8_t  count;
+    uint8_t  max_players;
+    char     host_name[16];
+    DWORD    seen_ms;
+} lan_game_t;
 
 enum {
     LPKT_STATE = 1,   /* host -> clients: full 4-slot roster + rules */
@@ -113,6 +132,10 @@ static uint32_t lobby_rules;
 /* Sockets (owned by lobby.c until handed off to net_adopt_lobby). */
 static SOCKET srv_sock = INVALID_SOCKET;
 static SOCKET cli_sock[4] = { INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET };
+static SOCKET udp_sock = INVALID_SOCKET;   /* host: broadcast sender; join form: LAN listener */
+static DWORD  beacon_next_ms;
+static lan_game_t lan_games[3];
+static int    n_lan_games;
 static uint8_t rx_buf[4][sizeof(lobby_pkt_t)];
 static size_t  rx_len[4];
 static int     rx_got_hello[4];   /* host: whether slot i sent lobby_hello_t */
@@ -158,6 +181,7 @@ static int send_all_blocking(SOCKET s, const void* p, size_t len) {
 
 static void lobby_net_reset(void) {
     if (srv_sock != INVALID_SOCKET) { closesocket(srv_sock); srv_sock = INVALID_SOCKET; }
+    if (udp_sock != INVALID_SOCKET) { closesocket(udp_sock); udp_sock = INVALID_SOCKET; }
     for (int i = 0; i < 4; i++) {
         if (cli_sock[i] != INVALID_SOCKET) { closesocket(cli_sock[i]); cli_sock[i] = INVALID_SOCKET; }
         rx_len[i] = 0;
@@ -166,6 +190,8 @@ static void lobby_net_reset(void) {
         slot_ready[i] = 0;
         slot_name[i][0] = 0;
     }
+    n_lan_games = 0;
+    beacon_next_ms = 0;
     dialing = 0;
     is_host = 0;
     my_slot = 0;
@@ -259,6 +285,98 @@ static void detect_lan_ip(char* out, size_t cap) {
     closesocket(s);
 }
 
+static void start_lan_beacon(void) {
+    if (udp_sock != INVALID_SOCKET) { closesocket(udp_sock); udp_sock = INVALID_SOCKET; }
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s == INVALID_SOCKET) return;
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, (char*)&one, sizeof one);
+    set_nonblock(s, 1);
+    udp_sock = s;
+    beacon_next_ms = 0;
+}
+
+static void send_lan_beacon(void) {
+    if (udp_sock == INVALID_SOCKET) return;
+    DWORD now = GetTickCount();
+    if (beacon_next_ms && now < beacon_next_ms) return;
+    beacon_next_ms = now + 500;
+
+    lobby_beacon_t b;
+    memset(&b, 0, sizeof b);
+    b.magic = LOBBY_BEACON_MAGIC;
+    b.port = (uint16_t)net_port;
+    b.count = (uint8_t)active_player_count();
+    b.max_players = 4;
+    snprintf(b.host_name, sizeof b.host_name, "%s", slot_name[0][0] ? slot_name[0] : "HOST");
+
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof dst);
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(LOBBY_BEACON_PORT);
+    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    sendto(udp_sock, (const char*)&b, (int)sizeof b, 0, (struct sockaddr*)&dst, sizeof dst);
+    /* Also ping loopback so two local instances on one PC discover each other. */
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sendto(udp_sock, (const char*)&b, (int)sizeof b, 0, (struct sockaddr*)&dst, sizeof dst);
+}
+
+static void start_lan_listen(void) {
+    net_init_once();
+    if (udp_sock != INVALID_SOCKET) { closesocket(udp_sock); udp_sock = INVALID_SOCKET; }
+    n_lan_games = 0;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s == INVALID_SOCKET) return;
+    int one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char*)&one, sizeof one);
+#ifdef SO_REUSEPORT
+    setsockopt(s, SOL_SOCKET, SO_REUSEPORT, (char*)&one, sizeof one);
+#endif
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(LOBBY_BEACON_PORT);
+    a.sin_addr.s_addr = INADDR_ANY;
+    if (bind(s, (struct sockaddr*)&a, sizeof a) != 0) { closesocket(s); return; }
+    set_nonblock(s, 1);
+    udp_sock = s;
+}
+
+static void poll_lan_discover(void) {
+    DWORD now = GetTickCount();
+    /* Drop stale entries not heard from in 4 seconds. */
+    int w = 0;
+    for (int i = 0; i < n_lan_games; i++)
+        if (now - lan_games[i].seen_ms < 4000) lan_games[w++] = lan_games[i];
+    n_lan_games = w;
+
+    if (udp_sock == INVALID_SOCKET) return;
+    for (int lim = 0; lim < 8; lim++) {
+        lobby_beacon_t b;
+        struct sockaddr_in from;
+        socklen_t flen = sizeof from;
+        int k = recvfrom(udp_sock, (char*)&b, (int)sizeof b, 0, (struct sockaddr*)&from, &flen);
+        if (k != (int)sizeof b || b.magic != LOBBY_BEACON_MAGIC || b.port == 0) break;
+        char ip[32] = "";
+        if (!inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip)) continue;
+        b.host_name[15] = 0;
+
+        int idx = -1;
+        for (int i = 0; i < n_lan_games; i++)
+            if (!strcmp(lan_games[i].ip, ip) && lan_games[i].port == b.port) { idx = i; break; }
+        if (idx < 0) {
+            if (n_lan_games >= 3) continue;
+            idx = n_lan_games++;
+        }
+        snprintf(lan_games[idx].ip, sizeof lan_games[idx].ip, "%s", ip);
+        lan_games[idx].port = b.port;
+        lan_games[idx].count = b.count;
+        lan_games[idx].max_players = b.max_players ? b.max_players : 4;
+        snprintf(lan_games[idx].host_name, sizeof lan_games[idx].host_name, "%s", b.host_name[0] ? b.host_name : "HOST");
+        lan_games[idx].seen_ms = now;
+    }
+}
+
 static int start_hosting(void) {
     net_init_once();
     lobby_net_reset();
@@ -303,6 +421,7 @@ static int start_hosting(void) {
     slot_present[0] = 1;
     slot_ready[0] = 1;
     snprintf(slot_name[0], sizeof slot_name[0], "%s", player_name[0] ? player_name : "PLAYER 1");
+    start_lan_beacon();
     screen = SCR_LOBBY;
     sel = 0;
     focus_field = -1;
@@ -359,8 +478,8 @@ static void host_start_game(void) {
         set_nodelay(s);
     }
 
-    /* Transfer listener and client sockets to net.c; clear our references so
-     * lobby_net_reset() won't close them. */
+    /* Transfer listener and client sockets to net.c; stop LAN beacon. */
+    if (udp_sock != INVALID_SOCKET) { closesocket(udp_sock); udp_sock = INVALID_SOCKET; }
     set_nonblock(srv_sock, 0);
     intptr_t ls = (intptr_t)srv_sock;
     srv_sock = INVALID_SOCKET;
@@ -444,6 +563,7 @@ static int sock_readable(SOCKET s) {
 }
 
 static void poll_host(void) {
+    send_lan_beacon();
     /* 1. Accept any incoming player connections. */
     if (srv_sock != INVALID_SOCKET && sock_readable(srv_sock)) {
         SOCKET s = accept(srv_sock, NULL, NULL);
@@ -624,7 +744,10 @@ static void poll_client(void) {
 void lobby_tick(void) {
     if (screen == SCR_CLOSED) return;
     if (is_host) poll_host();
-    else poll_client();
+    else {
+        if (screen == SCR_JOIN_FORM && !dialing) poll_lan_discover();
+        poll_client();
+    }
 }
 
 /* ---- 5x7 pixel bitmap font (ASCII 32..95) ---------------------------------- */
@@ -873,10 +996,15 @@ static const rect_t r_menu_item[4] = {
 static const rect_t r_menu_name = { 72, 126, 112, 13 };
 static const rect_t r_menu_port = { 194, 126, 54, 13 };
 
-static const rect_t r_join_addr = { 72,  70, 176, 13 };
-static const rect_t r_join_name = { 72, 100, 176, 13 };
-static const rect_t r_join_go   = { 72, 126,  84, 16 };
-static const rect_t r_join_back = { 164, 126,  84, 16 };
+static const rect_t r_join_addr = { 62,  60, 114, 12 };
+static const rect_t r_join_name = { 182, 60,  76, 12 };
+static const rect_t r_join_go   = { 62,  77,  94, 14 };
+static const rect_t r_join_back = { 164, 77,  94, 14 };
+static const rect_t r_lan_row[3] = {
+    { 62, 108, 196, 13 },
+    { 62, 123, 196, 13 },
+    { 62, 138, 196, 13 },
+};
 
 static const rect_t r_lobby_rules = { 62, 130, 196, 13 };
 static const rect_t r_lobby_act1  = { 62, 148,  96, 16 };   /* START GAME / READY */
@@ -920,12 +1048,38 @@ void lobby_draw(uint32_t* px, int* w, int* h) {
         draw_field(px, r_menu_port, "PORT", port_str, focus_field == 1);
         draw_text_center(px, 320, 200, 160, 150, "UP TO 4 PLAYERS OVER TCP", COL_TEXT_DIM, 0);
     } else if (screen == SCR_JOIN_FORM) {
-        draw_field(px, r_join_addr, "HOST ADDRESS (IP OR IP:PORT)", join_addr, focus_field == 0);
-        draw_field(px, r_join_name, "YOUR NAME", player_name, focus_field == 1);
+        draw_field(px, r_join_addr, "HOST ADDRESS", join_addr, focus_field == 0);
+        draw_field(px, r_join_name, "NAME", player_name, focus_field == 1);
         draw_button(px, r_join_go, dialing ? "DIALING..." : "CONNECT",
                     in_rect(mx, my, r_join_go) || (focus_field < 0 && sel == 0), dialing);
         draw_button(px, r_join_back, "BACK",
                     in_rect(mx, my, r_join_back) || (focus_field < 0 && sel == 1), 0);
+
+        draw_text(px, 320, 200, 62, 97, "LAN LOBBIES (CLICK TO JOIN)", COL_YELLOW);
+        if (n_lan_games == 0) {
+            fill_rect(px, 320, 200, 62, 108, 196, 43, COL_PANEL_IN);
+            frame_rect(px, 320, 200, 62, 108, 196, 43, COL_PANEL_LO, COL_PANEL_HI);
+            draw_text_center(px, 320, 200, 160, 126, "SEARCHING LAN...", COL_TEXT_DIS, 0);
+        } else {
+            for (int i = 0; i < 3; i++) {
+                rect_t r = r_lan_row[i];
+                if (i < n_lan_games) {
+                    int hot = !dialing && in_rect(mx, my, r);
+                    fill_rect(px, 320, 200, r.x, r.y, r.w, r.h, hot ? 0x005B780Cu : 0x006A8610u);
+                    frame_rect(px, 320, 200, r.x, r.y, r.w, r.h, hot ? COL_TEXT_HOT : COL_PANEL_HI, COL_PANEL_LO);
+                    char line[64];
+                    snprintf(line, sizeof line, "%-9.9s %s:%u", lan_games[i].host_name, lan_games[i].ip, lan_games[i].port);
+                    line[26] = 0;
+                    draw_text(px, 320, 200, r.x + 4, r.y + 3, line, hot ? COL_TEXT_HOT : COL_WHITE);
+                    char cnt[8];
+                    snprintf(cnt, sizeof cnt, "%u/%u", lan_games[i].count, lan_games[i].max_players);
+                    draw_text(px, 320, 200, r.x + r.w - 22, r.y + 3, cnt, COL_YELLOW);
+                } else {
+                    fill_rect(px, 320, 200, r.x, r.y, r.w, r.h, COL_PANEL_IN);
+                    frame_rect(px, 320, 200, r.x, r.y, r.w, r.h, COL_PANEL_LO, COL_PANEL_HI);
+                }
+            }
+        }
     } else if (screen == SCR_LOBBY) {
         char hdr[48];
         if (is_host && host_ip[0])
@@ -1094,6 +1248,7 @@ void lobby_open_join(void) {
     if (net_n) return;
     load_prefs();
     lobby_net_reset();
+    start_lan_listen();
     screen = SCR_JOIN_FORM;
     focus_field = 0;
     sel = 0;
@@ -1219,6 +1374,15 @@ int lobby_mouse_move(double dx, double dy, int buttons) {
         if (in_rect(mx, my, r_join_name)) { focus_field = 1; return 1; }
         if (in_rect(mx, my, r_join_go) && !dialing) { start_joining(); return 1; }
         if (in_rect(mx, my, r_join_back)) { lobby_net_reset(); screen = SCR_MENU; focus_field = -1; set_status("", 0); return 1; }
+        if (!dialing) {
+            for (int i = 0; i < n_lan_games; i++) {
+                if (in_rect(mx, my, r_lan_row[i])) {
+                    snprintf(join_addr, sizeof join_addr, "%s:%u", lan_games[i].ip, lan_games[i].port);
+                    start_joining();
+                    return 1;
+                }
+            }
+        }
         return 1;
     }
 

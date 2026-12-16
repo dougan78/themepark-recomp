@@ -20,9 +20,10 @@ start with `--lobby`):
   enter). Players appear in slots P1–P4 as they join; once 2 to 4 players are
   in the lobby, the host clicks **Start game** (or presses Enter) to launch
   everyone together in the same window.
-- **F2 Join game** connects to the host's address (`IP` or `IP:PORT`, remembered
-  in `themepark.ini`), shows the live player roster, and launches automatically
-  when the host starts.
+- **F2 Join game** automatically discovers open lobbies on your LAN (UDP port
+  7791) so you can click a host to join without typing an IP, or enter a host's
+  address manually (`IP` or `IP:PORT`, remembered in `themepark.ini`), and
+  launches automatically when the host starts.
 - **F3 Resume hosted game** resumes the last game this machine hosted after a
   crash.
 

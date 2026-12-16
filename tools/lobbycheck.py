@@ -243,6 +243,46 @@ static int test_ready_and_launch(int port) {
     return ok ? 0 : 1;
 }
 
+static int test_lan_discovery(int port) {
+    reset_adopt();
+    net_port = port;
+    setenv("TP_NAME", "LANHOST", 1);
+    lobby_open_host();
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        /* Client does NOT know the host's IP or port: listens for UDP LAN beacon
+         * and clicks the first discovered LAN lobby row (x=100, y=114). */
+        setenv("TP_NAME", "LANJOIN", 1);
+        setenv("TP_JOIN", "0.0.0.0:1", 1);
+        reset_adopt();
+        lobby_open_join();
+        for (int t = 0; t < 200; t++) {
+            lobby_tick();
+            if (t == 75) {
+                /* Move cursor from default (160, 48) to (100, 114) and click row 0. */
+                lobby_mouse_move(100 - 160, 114 - 48, 0);
+                lobby_mouse_move(0, 0, 1);
+                lobby_mouse_move(0, 0, 0);
+            }
+            if (got_adopt) break;
+            usleep(10000);
+        }
+        if (!got_adopt) _exit(2);
+        char msg[8] = "LAN!";
+        if (send((int)adopt_links[0], msg, 4, 0) != 4) _exit(3);
+        char ack[4] = { 0 };
+        if (recv((int)adopt_links[0], ack, 4, 0) != 4 || memcmp(ack, "OKAY", 4) != 0) _exit(4);
+        close((int)adopt_links[0]);
+        _exit(0);
+    }
+
+    for (int t = 0; t < 120; t++) { lobby_tick(); usleep(10000); }
+    lobby_key(0x1C, 1); /* Host starts 2-player match */
+    int ok = got_adopt && adopt_n == 2 && verify_host_sockets() == 0 && wait_child(pid) == 0;
+    return ok ? 0 : 1;
+}
+
 int main(void) {
     struct { const char* name; int (*fn)(int); int port; } cases[] = {
         { "full_lobby",       test_full_lobby,       18790 },
@@ -250,6 +290,7 @@ int main(void) {
         { "host_cancel",      test_host_cancel,      18810 },
         { "port_fallback",    test_port_fallback,    18820 },
         { "ready_and_launch", test_ready_and_launch, 18830 },
+        { "lan_discovery",    test_lan_discovery,    18840 },
     };
     int failed = 0;
     for (int i = 0; i < (int)(sizeof cases / sizeof cases[0]); i++) {
