@@ -1,0 +1,1204 @@
+/*
+ * Multiplayer menu and 4-player lobby (lobby.h).
+ *
+ * Draws a 320x200 Theme Park-styled menu and lobby directly into the presenter
+ * framebuffer (0x00RRGGBB), runs a non-blocking TCP lobby handshake on the
+ * window thread (60 Hz tick), and hands the live sockets to net.c via
+ * net_adopt_lobby() when the host starts the match.
+ */
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <process.h>
+#define getpid _getpid
+#define MSG_NOSIGNAL 0
+typedef int socklen_t;
+#else
+#include "compat.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+typedef int SOCKET;
+#define INVALID_SOCKET (-1)
+#define closesocket close
+#endif
+
+#include <ctype.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "dos32.h"
+#include "present.h"
+#include "net.h"
+#include "rules.h"
+#include "lobby.h"
+
+extern int  net_port, net_resume;
+extern char net_join[256];
+
+volatile int lobby_launch_players;
+volatile int lobby_start_on_boot;
+
+/* ---- lobby wire protocol --------------------------------------------------- */
+
+#define LOBBY_MAGIC 0x4C4E5054u   /* "TPNL": Theme Park Net Lobby */
+
+enum {
+    LPKT_STATE = 1,   /* host -> clients: full 4-slot roster + rules */
+    LPKT_READY = 2,   /* client -> host: ready toggle + name */
+    LPKT_START = 3,   /* host -> clients: compacted slot, count, game_id, rules, names */
+    LPKT_FULL  = 4,   /* host -> client: lobby already has 4 players */
+};
+
+typedef struct {
+    uint32_t magic;
+    char     name[16];
+} lobby_hello_t;
+
+typedef struct {
+    uint8_t  type;
+    uint8_t  slot;
+    uint8_t  count;
+    uint8_t  flags;        /* LPKT_READY: 0/1; LPKT_STATE: host's own slot */
+    uint32_t game_id;
+    uint32_t rules;
+    char     names[4][16];
+    uint8_t  present[4];
+    uint8_t  ready[4];
+} lobby_pkt_t;
+
+/* ---- lobby state ----------------------------------------------------------- */
+
+enum {
+    SCR_CLOSED = 0,
+    SCR_MENU,        /* Host / Join / Resume + Name & Port */
+    SCR_JOIN_FORM,   /* Host Address + Name + Connect */
+    SCR_LOBBY,       /* 4-player lobby room (host or client) */
+};
+
+static int screen = SCR_CLOSED;
+static int is_host;
+static int my_slot;
+static int my_ready;
+static int sel;               /* keyboard-selected item index */
+static int focus_field;       /* editable text field index, or -1 */
+static int shift_down;
+static double cur_x = 160.0, cur_y = 48.0;
+static int prev_buttons;
+static int main_menu_visible; /* detected 320x200 original main menu on last frame */
+static int main_menu_hover;   /* cursor over F7 MULTIPLAYER on the original main menu */
+
+static char player_name[16] = "PLAYER 1";
+static char join_addr[64]   = "127.0.0.1";
+static char port_str[8]     = "7790";
+static char status_msg[96]  = "";
+static int  status_err;
+
+/* Lobby roster (slots 0..3; slot 0 is always the host). */
+static char    slot_name[4][16];
+static uint8_t slot_present[4];
+static uint8_t slot_ready[4];
+static uint32_t lobby_rules;
+
+/* Sockets (owned by lobby.c until handed off to net_adopt_lobby). */
+static SOCKET srv_sock = INVALID_SOCKET;
+static SOCKET cli_sock[4] = { INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET };
+static uint8_t rx_buf[4][sizeof(lobby_pkt_t)];
+static size_t  rx_len[4];
+static int     rx_got_hello[4];   /* host: whether slot i sent lobby_hello_t */
+static int     dialing;           /* client: non-blocking connect() in progress */
+static DWORD   dial_start_ms;
+
+/* ---- socket helpers -------------------------------------------------------- */
+
+static void net_init_once(void) {
+#ifdef _WIN32
+    static int done;
+    if (!done) { WSADATA w; WSAStartup(MAKEWORD(2, 2), &w); done = 1; }
+#endif
+}
+
+static void set_nonblock(SOCKET s, int nb) {
+#ifdef _WIN32
+    u_long mode = nb ? 1 : 0;
+    ioctlsocket(s, FIONBIO, &mode);
+#else
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl >= 0) fcntl(s, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+#endif
+}
+
+static void set_nodelay(SOCKET s) {
+    int one = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&one, sizeof one);
+}
+
+static int send_all_blocking(SOCKET s, const void* p, size_t len) {
+    set_nonblock(s, 0);
+    const char* c = (const char*)p;
+    while (len > 0) {
+        int k = send(s, c, (int)len, MSG_NOSIGNAL);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) { set_nonblock(s, 1); return -1; }
+        c += k; len -= (size_t)k;
+    }
+    set_nonblock(s, 1);
+    return 0;
+}
+
+static void lobby_net_reset(void) {
+    if (srv_sock != INVALID_SOCKET) { closesocket(srv_sock); srv_sock = INVALID_SOCKET; }
+    for (int i = 0; i < 4; i++) {
+        if (cli_sock[i] != INVALID_SOCKET) { closesocket(cli_sock[i]); cli_sock[i] = INVALID_SOCKET; }
+        rx_len[i] = 0;
+        rx_got_hello[i] = 0;
+        slot_present[i] = 0;
+        slot_ready[i] = 0;
+        slot_name[i][0] = 0;
+    }
+    dialing = 0;
+    is_host = 0;
+    my_slot = 0;
+    my_ready = 0;
+}
+
+static void set_status(const char* msg, int is_err) {
+    snprintf(status_msg, sizeof status_msg, "%s", msg ? msg : "");
+    status_err = is_err;
+}
+
+static void load_prefs(void) {
+    static int loaded;
+    if (loaded) return;
+    loaded = 1;
+    present_ini_get("net", "name", "PLAYER 1", player_name, (int)sizeof player_name);
+    if (!player_name[0]) snprintf(player_name, sizeof player_name, "PLAYER 1");
+    present_ini_get("net", "join", "127.0.0.1", join_addr, (int)sizeof join_addr);
+    int p = present_ini_int("net", "port", net_port > 0 ? net_port : 7790);
+    if (p < 1 || p > 65535) p = 7790;
+    net_port = p;
+    snprintf(port_str, sizeof port_str, "%d", net_port);
+}
+
+static void save_prefs(void) {
+    present_ini_set("net", "name", player_name);
+    present_ini_set("net", "join", join_addr);
+    int p = atoi(port_str);
+    if (p >= 1 && p <= 65535) {
+        net_port = p;
+        present_ini_set_int("net", "port", net_port);
+    }
+}
+
+static int active_player_count(void) {
+    int n = 0;
+    for (int i = 0; i < 4; i++) if (slot_present[i]) n++;
+    return n;
+}
+
+/* ---- lobby networking: host ------------------------------------------------ */
+
+static void host_broadcast_state(void) {
+    lobby_pkt_t pkt;
+    memset(&pkt, 0, sizeof pkt);
+    pkt.type = LPKT_STATE;
+    pkt.count = (uint8_t)active_player_count();
+    pkt.rules = lobby_rules;
+    memcpy(pkt.names, slot_name, sizeof pkt.names);
+    memcpy(pkt.present, slot_present, sizeof pkt.present);
+    memcpy(pkt.ready, slot_ready, sizeof pkt.ready);
+    for (int i = 1; i < 4; i++) {
+        if (!slot_present[i] || cli_sock[i] == INVALID_SOCKET) continue;
+        pkt.slot = (uint8_t)i;
+        if (send_all_blocking(cli_sock[i], &pkt, sizeof pkt) != 0) {
+            closesocket(cli_sock[i]);
+            cli_sock[i] = INVALID_SOCKET;
+            slot_present[i] = 0;
+            slot_ready[i] = 0;
+            slot_name[i][0] = 0;
+        }
+    }
+}
+
+static int start_hosting(void) {
+    net_init_once();
+    lobby_net_reset();
+    save_prefs();
+
+    int want = net_port > 0 ? net_port : 7790;
+    int port = want;
+    for (; port <= want + 9; port++) {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+        if (s == INVALID_SOCKET) continue;
+        int one = 1;
+#ifdef _WIN32
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char*)&one, sizeof one);
+#else
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char*)&one, sizeof one);
+#endif
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_port = htons((uint16_t)port);
+        a.sin_addr.s_addr = INADDR_ANY;
+        if (!bind(s, (struct sockaddr*)&a, sizeof a) && !listen(s, 4)) {
+            srv_sock = s;
+            net_port = port;
+            snprintf(port_str, sizeof port_str, "%d", net_port);
+            break;
+        }
+        closesocket(s);
+    }
+    if (srv_sock == INVALID_SOCKET) {
+        set_status("CANNOT LISTEN ON PORT (IN USE)", 1);
+        return -1;
+    }
+    set_nonblock(srv_sock, 1);
+
+    is_host = 1;
+    my_slot = 0;
+    my_ready = 1;
+    lobby_rules = tp_rules;
+    slot_present[0] = 1;
+    slot_ready[0] = 1;
+    snprintf(slot_name[0], sizeof slot_name[0], "%s", player_name[0] ? player_name : "PLAYER 1");
+    screen = SCR_LOBBY;
+    sel = 0;
+    focus_field = -1;
+    if (net_port != want) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "PORT %d BUSY - HOSTING ON PORT %d", want, net_port);
+        set_status(msg, 0);
+    } else {
+        set_status("WAITING FOR PLAYERS (2-4 NEEDED)...", 0);
+    }
+    return 0;
+}
+
+static void host_start_game(void) {
+    int n = active_player_count();
+    if (!is_host || n < 2) {
+        set_status("NEED AT LEAST 2 PLAYERS TO START", 1);
+        return;
+    }
+    /* Compact active slots into contiguous indices 0..n-1. */
+    intptr_t adopted[4] = { (intptr_t)INVALID_SOCKET, (intptr_t)INVALID_SOCKET,
+                            (intptr_t)INVALID_SOCKET, (intptr_t)INVALID_SOCKET };
+    char compact_names[4][16];
+    memset(compact_names, 0, sizeof compact_names);
+    uint32_t gid = (uint32_t)time(NULL) * 2654435761u ^ (uint32_t)getpid();
+    tp_rules = lobby_rules;
+
+    int dst = 0;
+    snprintf(compact_names[dst++], 16, "%s", slot_name[0]);
+    for (int i = 1; i < 4; i++) {
+        if (!slot_present[i] || cli_sock[i] == INVALID_SOCKET) continue;
+        adopted[dst] = (intptr_t)cli_sock[i];
+        snprintf(compact_names[dst], 16, "%s", slot_name[i]);
+        dst++;
+    }
+
+    lobby_pkt_t pkt;
+    memset(&pkt, 0, sizeof pkt);
+    pkt.type = LPKT_START;
+    pkt.count = (uint8_t)n;
+    pkt.game_id = gid;
+    pkt.rules = lobby_rules;
+    memcpy(pkt.names, compact_names, sizeof pkt.names);
+    for (int i = 0; i < n; i++) pkt.present[i] = 1, pkt.ready[i] = 1;
+
+    for (int i = 1; i < n; i++) {
+        SOCKET s = (SOCKET)adopted[i];
+        pkt.slot = (uint8_t)i;
+        if (send_all_blocking(s, &pkt, sizeof pkt) != 0) {
+            set_status("A PLAYER DISCONNECTED WHILE STARTING", 1);
+            return;
+        }
+        set_nonblock(s, 0);
+        set_nodelay(s);
+    }
+
+    /* Transfer listener and client sockets to net.c; clear our references so
+     * lobby_net_reset() won't close them. */
+    set_nonblock(srv_sock, 0);
+    intptr_t ls = (intptr_t)srv_sock;
+    srv_sock = INVALID_SOCKET;
+    for (int i = 0; i < 4; i++) cli_sock[i] = INVALID_SOCKET;
+
+    net_adopt_lobby(0, n, gid, lobby_rules, ls, adopted, compact_names);
+    screen = SCR_CLOSED;
+    lobby_launch_players = n;
+    dos32_quit = 1;
+}
+
+/* ---- lobby networking: client ---------------------------------------------- */
+
+static int start_joining(void) {
+    net_init_once();
+    lobby_net_reset();
+    save_prefs();
+
+    char host[128], pbuf[16];
+    const char* port;
+    snprintf(host, sizeof host, "%s", join_addr);
+    char* colon = strrchr(host, ':');
+    if (colon) { *colon = 0; port = colon + 1; }
+    else { snprintf(pbuf, sizeof pbuf, "%d", net_port > 0 ? net_port : 7790); port = pbuf; }
+
+    struct addrinfo hint, *res = NULL;
+    memset(&hint, 0, sizeof hint);
+    hint.ai_family = AF_INET;
+    hint.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port, &hint, &res) != 0 || !res) {
+        set_status("COULD NOT RESOLVE HOST ADDRESS", 1);
+        return -1;
+    }
+
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) { freeaddrinfo(res); set_status("SOCKET ERROR", 1); return -1; }
+    set_nonblock(s, 1);
+    int rc = connect(s, res->ai_addr, (int)res->ai_addrlen);
+    freeaddrinfo(res);
+
+    if (rc != 0) {
+#ifdef _WIN32
+        int err = WSAGetLastError();
+        if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+            closesocket(s); set_status("CONNECTION REFUSED", 1); return -1;
+        }
+#else
+        if (errno != EINPROGRESS && errno != EWOULDBLOCK) {
+            closesocket(s); set_status("CONNECTION REFUSED", 1); return -1;
+        }
+#endif
+    }
+
+    cli_sock[0] = s;
+    is_host = 0;
+    dialing = 1;
+    dial_start_ms = GetTickCount();
+    set_status("CONNECTING TO HOST...", 0);
+    return 0;
+}
+
+static void client_send_ready(void) {
+    if (is_host || dialing || cli_sock[0] == INVALID_SOCKET) return;
+    lobby_pkt_t pkt;
+    memset(&pkt, 0, sizeof pkt);
+    pkt.type = LPKT_READY;
+    pkt.slot = (uint8_t)my_slot;
+    pkt.flags = (uint8_t)my_ready;
+    snprintf(pkt.names[0], 16, "%s", player_name[0] ? player_name : "PLAYER");
+    send_all_blocking(cli_sock[0], &pkt, sizeof pkt);
+}
+
+/* ---- non-blocking 60 Hz socket poll ---------------------------------------- */
+
+static int sock_readable(SOCKET s) {
+    fd_set rf;
+    FD_ZERO(&rf);
+    FD_SET(s, &rf);
+    struct timeval tv = { 0, 0 };
+    return select((int)s + 1, &rf, NULL, NULL, &tv) > 0 && FD_ISSET(s, &rf);
+}
+
+static void poll_host(void) {
+    /* 1. Accept any incoming player connections. */
+    if (srv_sock != INVALID_SOCKET && sock_readable(srv_sock)) {
+        SOCKET s = accept(srv_sock, NULL, NULL);
+        if (s != INVALID_SOCKET) {
+            int free_slot = -1;
+            for (int i = 1; i < 4; i++) if (!slot_present[i] && cli_sock[i] == INVALID_SOCKET) { free_slot = i; break; }
+            if (free_slot < 0) {
+                lobby_pkt_t full;
+                memset(&full, 0, sizeof full);
+                full.type = LPKT_FULL;
+                send_all_blocking(s, &full, sizeof full);
+                closesocket(s);
+            } else {
+                set_nonblock(s, 1);
+                set_nodelay(s);
+                cli_sock[free_slot] = s;
+                rx_len[free_slot] = 0;
+                rx_got_hello[free_slot] = 0;
+            }
+        }
+    }
+
+    /* 2. Read hello or ready packets from connected slots. */
+    int changed = 0;
+    for (int i = 1; i < 4; i++) {
+        SOCKET s = cli_sock[i];
+        if (s == INVALID_SOCKET || !sock_readable(s)) continue;
+        size_t need = rx_got_hello[i] ? sizeof(lobby_pkt_t) : sizeof(lobby_hello_t);
+        int k = recv(s, (char*)rx_buf[i] + rx_len[i], (int)(need - rx_len[i]), 0);
+        if (k <= 0) {
+            closesocket(s);
+            cli_sock[i] = INVALID_SOCKET;
+            rx_len[i] = 0;
+            rx_got_hello[i] = 0;
+            if (slot_present[i]) {
+                slot_present[i] = 0;
+                slot_ready[i] = 0;
+                slot_name[i][0] = 0;
+                changed = 1;
+            }
+            continue;
+        }
+        rx_len[i] += (size_t)k;
+        if (rx_len[i] < need) continue;
+        rx_len[i] = 0;
+
+        if (!rx_got_hello[i]) {
+            lobby_hello_t h;
+            memcpy(&h, rx_buf[i], sizeof h);
+            if (h.magic != LOBBY_MAGIC) {
+                closesocket(s);
+                cli_sock[i] = INVALID_SOCKET;
+                continue;
+            }
+            rx_got_hello[i] = 1;
+            slot_present[i] = 1;
+            slot_ready[i] = 1;
+            h.name[15] = 0;
+            if (h.name[0]) snprintf(slot_name[i], 16, "%s", h.name);
+            else snprintf(slot_name[i], 16, "PLAYER %d", i + 1);
+            changed = 1;
+        } else {
+            lobby_pkt_t p;
+            memcpy(&p, rx_buf[i], sizeof p);
+            if (p.type == LPKT_READY) {
+                slot_ready[i] = p.flags ? 1 : 0;
+                p.names[0][15] = 0;
+                if (p.names[0][0]) snprintf(slot_name[i], 16, "%s", p.names[0]);
+                changed = 1;
+            }
+        }
+    }
+
+    if (changed) {
+        host_broadcast_state();
+        int n = active_player_count();
+        if (n >= 2) {
+            char msg[96];
+            snprintf(msg, sizeof msg, "%d PLAYERS IN LOBBY - READY TO START!", n);
+            set_status(msg, 0);
+        } else {
+            set_status("WAITING FOR PLAYERS (2-4 NEEDED)...", 0);
+        }
+    }
+}
+
+static void poll_client(void) {
+    SOCKET s = cli_sock[0];
+    if (s == INVALID_SOCKET) return;
+
+    if (dialing) {
+        fd_set wf, ef;
+        FD_ZERO(&wf); FD_ZERO(&ef);
+        FD_SET(s, &wf); FD_SET(s, &ef);
+        struct timeval tv = { 0, 0 };
+        int r = select((int)s + 1, NULL, &wf, &ef, &tv);
+        if (r == 0) {
+            if (GetTickCount() - dial_start_ms > 8000) {
+                lobby_net_reset();
+                set_status("TIMED OUT CONNECTING TO HOST", 1);
+            }
+            return;
+        }
+        int err = 0;
+        socklen_t elen = sizeof err;
+        getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &elen);
+        if (err != 0 || FD_ISSET(s, &ef)) {
+            lobby_net_reset();
+            set_status("COULD NOT CONNECT TO HOST", 1);
+            return;
+        }
+        dialing = 0;
+        set_nodelay(s);
+        lobby_hello_t h;
+        memset(&h, 0, sizeof h);
+        h.magic = LOBBY_MAGIC;
+        snprintf(h.name, sizeof h.name, "%s", player_name[0] ? player_name : "PLAYER");
+        if (send_all_blocking(s, &h, sizeof h) != 0) {
+            lobby_net_reset();
+            set_status("LOST CONNECTION TO HOST", 1);
+            return;
+        }
+        my_ready = 1;
+        screen = SCR_LOBBY;
+        sel = 0;
+        focus_field = -1;
+        set_status("CONNECTED! WAITING FOR HOST TO START...", 0);
+        return;
+    }
+
+    if (!sock_readable(s)) return;
+    int k = recv(s, (char*)rx_buf[0] + rx_len[0], (int)(sizeof(lobby_pkt_t) - rx_len[0]), 0);
+    if (k <= 0) {
+        lobby_net_reset();
+        screen = SCR_JOIN_FORM;
+        set_status("HOST CLOSED THE LOBBY", 1);
+        return;
+    }
+    rx_len[0] += (size_t)k;
+    if (rx_len[0] < sizeof(lobby_pkt_t)) return;
+    rx_len[0] = 0;
+
+    lobby_pkt_t p;
+    memcpy(&p, rx_buf[0], sizeof p);
+    if (p.type == LPKT_FULL) {
+        lobby_net_reset();
+        screen = SCR_JOIN_FORM;
+        set_status("LOBBY IS FULL (4 PLAYERS MAX)", 1);
+    } else if (p.type == LPKT_STATE) {
+        my_slot = p.slot;
+        lobby_rules = p.rules;
+        memcpy(slot_name, p.names, sizeof slot_name);
+        memcpy(slot_present, p.present, sizeof slot_present);
+        memcpy(slot_ready, p.ready, sizeof slot_ready);
+        my_ready = slot_ready[my_slot & 3];
+    } else if (p.type == LPKT_START) {
+        int me = p.slot;
+        int n  = p.count;
+        if (n < 2 || n > 4 || me < 1 || me >= n) {
+            lobby_net_reset();
+            screen = SCR_JOIN_FORM;
+            set_status("INVALID START PACKET FROM HOST", 1);
+            return;
+        }
+        set_nonblock(s, 0);
+        set_nodelay(s);
+        intptr_t links[4] = { (intptr_t)s, (intptr_t)INVALID_SOCKET,
+                              (intptr_t)INVALID_SOCKET, (intptr_t)INVALID_SOCKET };
+        cli_sock[0] = INVALID_SOCKET;   /* ownership transferred to net.c */
+        snprintf(net_join, sizeof net_join, "%s", join_addr);
+        net_adopt_lobby(me, n, p.game_id, p.rules, (intptr_t)INVALID_SOCKET, links, p.names);
+        screen = SCR_CLOSED;
+        lobby_launch_players = n;
+        dos32_quit = 1;
+    }
+}
+
+void lobby_tick(void) {
+    if (screen == SCR_CLOSED) return;
+    if (is_host) poll_host();
+    else poll_client();
+}
+
+/* ---- 5x7 pixel bitmap font (ASCII 32..95) ---------------------------------- */
+
+static const uint8_t font5x7[64][7] = {
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, /* ' ' */
+    {0x04,0x04,0x04,0x04,0x04,0x00,0x04}, /* '!' */
+    {0x0A,0x0A,0x00,0x00,0x00,0x00,0x00}, /* '"' */
+    {0x0A,0x1F,0x0A,0x0A,0x1F,0x0A,0x00}, /* '#' */
+    {0x04,0x0F,0x14,0x0E,0x05,0x1E,0x04}, /* '$' */
+    {0x18,0x19,0x02,0x04,0x08,0x13,0x03}, /* '%' */
+    {0x0C,0x12,0x14,0x08,0x15,0x12,0x0D}, /* '&' */
+    {0x04,0x04,0x00,0x00,0x00,0x00,0x00}, /* ''' */
+    {0x02,0x04,0x08,0x08,0x08,0x04,0x02}, /* '(' */
+    {0x08,0x04,0x02,0x02,0x02,0x04,0x08}, /* ')' */
+    {0x00,0x0A,0x04,0x1F,0x04,0x0A,0x00}, /* '*' */
+    {0x00,0x04,0x04,0x1F,0x04,0x04,0x00}, /* '+' */
+    {0x00,0x00,0x00,0x00,0x04,0x04,0x08}, /* ',' */
+    {0x00,0x00,0x00,0x1F,0x00,0x00,0x00}, /* '-' */
+    {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C}, /* '.' */
+    {0x01,0x02,0x02,0x04,0x08,0x08,0x10}, /* '/' */
+    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, /* '0' */
+    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, /* '1' */
+    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F}, /* '2' */
+    {0x1F,0x02,0x04,0x06,0x01,0x11,0x0E}, /* '3' */
+    {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, /* '4' */
+    {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}, /* '5' */
+    {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}, /* '6' */
+    {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}, /* '7' */
+    {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, /* '8' */
+    {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}, /* '9' */
+    {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00}, /* ':' */
+    {0x00,0x0C,0x0C,0x00,0x0C,0x04,0x08}, /* ';' */
+    {0x02,0x04,0x08,0x10,0x08,0x04,0x02}, /* '<' */
+    {0x00,0x00,0x1F,0x00,0x1F,0x00,0x00}, /* '=' */
+    {0x08,0x04,0x02,0x01,0x02,0x04,0x08}, /* '>' */
+    {0x0E,0x11,0x01,0x06,0x04,0x00,0x04}, /* '?' */
+    {0x0E,0x11,0x17,0x15,0x17,0x10,0x0E}, /* '@' */
+    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}, /* 'A' */
+    {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}, /* 'B' */
+    {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}, /* 'C' */
+    {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}, /* 'D' */
+    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}, /* 'E' */
+    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}, /* 'F' */
+    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}, /* 'G' */
+    {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}, /* 'H' */
+    {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}, /* 'I' */
+    {0x07,0x02,0x02,0x02,0x12,0x12,0x0C}, /* 'J' */
+    {0x11,0x12,0x14,0x18,0x14,0x12,0x11}, /* 'K' */
+    {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}, /* 'L' */
+    {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}, /* 'M' */
+    {0x11,0x19,0x15,0x13,0x11,0x11,0x11}, /* 'N' */
+    {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}, /* 'O' */
+    {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}, /* 'P' */
+    {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}, /* 'Q' */
+    {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}, /* 'R' */
+    {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}, /* 'S' */
+    {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}, /* 'T' */
+    {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}, /* 'U' */
+    {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}, /* 'V' */
+    {0x11,0x11,0x11,0x15,0x15,0x1B,0x11}, /* 'W' */
+    {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}, /* 'X' */
+    {0x11,0x11,0x0A,0x04,0x04,0x04,0x04}, /* 'Y' */
+    {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}, /* 'Z' */
+    {0x0E,0x08,0x08,0x08,0x08,0x08,0x0E}, /* '[' */
+    {0x10,0x08,0x08,0x04,0x02,0x02,0x01}, /* '\' */
+    {0x0E,0x02,0x02,0x02,0x02,0x02,0x0E}, /* ']' */
+    {0x04,0x0A,0x11,0x00,0x00,0x00,0x00}, /* '^' */
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x1F}, /* '_' */
+};
+
+/* Theme Park 1994 main-menu palette (0x00RRGGBB). */
+#define COL_PANEL      0x0082A014u   /* main olive-lime panel */
+#define COL_PANEL_HI   0x0096B420u   /* raised highlight */
+#define COL_PANEL_LO   0x005B720Cu   /* recessed / bevel dark */
+#define COL_PANEL_IN   0x00495E08u   /* inset input field background */
+#define COL_TEXT_DIM   0x004A6209u   /* normal menu text (F1..F6) */
+#define COL_TEXT_HOT   0x002EE82Eu   /* hovered/selected menu text */
+#define COL_TEXT_DIS   0x00657D10u   /* disabled item */
+#define COL_WHITE      0x00F8F8F8u   /* banner / header white */
+#define COL_BLACK      0x000A1404u   /* logo black */
+#define COL_YELLOW     0x00FFE448u   /* host badge / accent */
+#define COL_ERR        0x00FF5444u   /* error text */
+#define COL_SHADOW     0x002B3A05u   /* subtle text drop shadow */
+
+static void put_px(uint32_t* px, int w, int h, int x, int y, uint32_t c) {
+    if (x >= 0 && x < w && y >= 0 && y < h) px[y * w + x] = c;
+}
+
+static void fill_rect(uint32_t* px, int w, int h, int x, int y, int rw, int rh, uint32_t c) {
+    for (int yy = y; yy < y + rh; yy++) {
+        if (yy < 0 || yy >= h) continue;
+        for (int xx = x; xx < x + rw; xx++)
+            if (xx >= 0 && xx < w) px[yy * w + xx] = c;
+    }
+}
+
+static void frame_rect(uint32_t* px, int w, int h, int x, int y, int rw, int rh, uint32_t tl, uint32_t br) {
+    fill_rect(px, w, h, x, y, rw, 1, tl);
+    fill_rect(px, w, h, x, y, 1, rh, tl);
+    fill_rect(px, w, h, x, y + rh - 1, rw, 1, br);
+    fill_rect(px, w, h, x + rw - 1, y, 1, rh, br);
+}
+
+static void draw_char(uint32_t* px, int w, int h, int x, int y, char ch, uint32_t c, int scale) {
+    int u = (unsigned char)ch;
+    if (u >= 'a' && u <= 'z') u -= 32;
+    if (u < 32 || u > 95) u = '?';
+    const uint8_t* g = font5x7[u - 32];
+    for (int r = 0; r < 7; r++)
+        for (int b = 0; b < 5; b++)
+            if (g[r] & (1 << (4 - b)))
+                fill_rect(px, w, h, x + b * scale, y + r * scale, scale, scale, c);
+}
+
+static void draw_text(uint32_t* px, int w, int h, int x, int y, const char* s, uint32_t c) {
+    for (; *s; s++, x += 6) draw_char(px, w, h, x, y, *s, c, 1);
+}
+
+static void draw_text_shadow(uint32_t* px, int w, int h, int x, int y, const char* s, uint32_t c) {
+    draw_text(px, w, h, x + 1, y + 1, s, COL_SHADOW);
+    draw_text(px, w, h, x, y, s, c);
+}
+
+static void draw_text_center(uint32_t* px, int w, int h, int cx, int y, const char* s, uint32_t c, int shadow) {
+    int tw = (int)strlen(s) * 6;
+    if (shadow) draw_text_shadow(px, w, h, cx - tw / 2, y, s, c);
+    else draw_text(px, w, h, cx - tw / 2, y, s, c);
+}
+
+/* Iconic 11x13 pixel Theme Park pointing hand cursor. */
+static const char* const hand_cursor[13] = {
+    "...oo......",
+    "..oXXo.....",
+    "..oXXo.....",
+    "..oXXooo...",
+    "..oXXoXXoo.",
+    "oooXXoXXoXo",
+    "oXoXXXXXXo.",
+    "oXXoXXXXXo.",
+    ".oXXXXXXXo.",
+    ".oXXXXXXXo.",
+    "..oXXXXXo..",
+    "..oXXXXXo..",
+    "...ooooo...",
+};
+
+static void draw_cursor(uint32_t* px, int w, int h, int cx, int cy) {
+    for (int r = 0; r < 13; r++)
+        for (int c = 0; c < 11; c++) {
+            char ch = hand_cursor[r][c];
+            if (ch == 'o') put_px(px, w, h, cx + c - 3, cy + r, 0x00181008u);
+            else if (ch == 'X') put_px(px, w, h, cx + c - 3, cy + r, 0x00E89A58u);
+        }
+}
+
+/* Procedural Theme Park grass + flowers + raised olive panel + theme PARK banner. */
+static void draw_backdrop(uint32_t* px) {
+    static const uint32_t grass[4] = { 0x006A820Eu, 0x00769012u, 0x005F760Cu, 0x00809A16u };
+    for (int y = 0; y < 200; y++) {
+        for (int x = 0; x < 320; x++) {
+            uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u;
+            h = (h ^ (h >> 13)) * 1274126177u;
+            px[y * 320 + x] = grass[(h >> 16) & 3];
+        }
+    }
+    /* Small pixel flowers in the left grass margin (nod to main-menu.png). */
+    static const struct { int x, y; uint32_t pet, ctr; } fl[] = {
+        { 26, 14, 0x00E02820u, 0x00FFD830u },
+        { 14, 42, 0x004850E8u, 0x00FFE040u },
+        { 32, 34, 0x009838C8u, 0x00FFE040u },
+        { 40, 26, 0x00E87020u, 0x00FFF060u },
+        { 292, 24, 0x00E02820u, 0x00FFD830u },
+        { 286, 168, 0x004850E8u, 0x00FFE040u },
+    };
+    for (int i = 0; i < (int)(sizeof fl / sizeof fl[0]); i++) {
+        int fx = fl[i].x, fy = fl[i].y;
+        fill_rect(px, 320, 200, fx - 3, fy - 1, 7, 3, fl[i].pet);
+        fill_rect(px, 320, 200, fx - 1, fy - 3, 3, 7, fl[i].pet);
+        fill_rect(px, 320, 200, fx - 1, fy - 1, 3, 3, fl[i].ctr);
+    }
+
+    /* Center olive panel with subtle shadow. */
+    fill_rect(px, 320, 200, 50, 12, 224, 178, 0x00485C08u);
+    fill_rect(px, 320, 200, 48, 10, 224, 178, COL_PANEL);
+    frame_rect(px, 320, 200, 48, 10, 224, 178, COL_PANEL_HI, COL_PANEL_LO);
+
+    /* Split black-and-white "theme PARK" logo box at the top of the panel. */
+    fill_rect(px, 320, 200, 54, 15, 212, 24, COL_WHITE);
+    fill_rect(px, 320, 200, 55, 16, 105, 22, COL_WHITE);
+    fill_rect(px, 320, 200, 160, 16, 105, 22, COL_BLACK);
+    frame_rect(px, 320, 200, 54, 15, 212, 24, COL_BLACK, COL_BLACK);
+    /* Bold "theme" on white left, crisp "P A R K" on black right. */
+    const char* t1 = "THEME";
+    for (int i = 0; t1[i]; i++) {
+        draw_char(px, 320, 200, 74 + i * 13, 20, t1[i], COL_BLACK, 2);
+        draw_char(px, 320, 200, 75 + i * 13, 20, t1[i], COL_BLACK, 2);
+    }
+    const char* t2 = "PARK";
+    for (int i = 0; t2[i]; i++)
+        draw_char(px, 320, 200, 174 + i * 20, 20, t2[i], COL_WHITE, 2);
+
+    /* White block subtitle directly under the logo box. */
+    draw_text_center(px, 320, 200, 160, 43, "MULTIPLAYER LOBBY", COL_WHITE, 1);
+}
+
+/* ---- hit-testing helpers --------------------------------------------------- */
+
+typedef struct { int x, y, w, h; } rect_t;
+
+static int in_rect(int x, int y, rect_t r) {
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+static void draw_field(uint32_t* px, rect_t r, const char* label, const char* val, int focused) {
+    draw_text(px, 320, 200, r.x, r.y - 9, label, focused ? COL_WHITE : COL_TEXT_DIM);
+    fill_rect(px, 320, 200, r.x, r.y, r.w, r.h, COL_PANEL_IN);
+    frame_rect(px, 320, 200, r.x, r.y, r.w, r.h,
+               focused ? COL_TEXT_HOT : COL_PANEL_LO,
+               focused ? COL_TEXT_HOT : COL_PANEL_HI);
+    draw_text(px, 320, 200, r.x + 4, r.y + 3, val, COL_WHITE);
+    if (focused && ((GetTickCount() / 400) & 1)) {
+        int cx = r.x + 4 + (int)strlen(val) * 6;
+        if (cx < r.x + r.w - 4) fill_rect(px, 320, 200, cx, r.y + 2, 4, 8, COL_TEXT_HOT);
+    }
+}
+
+static void draw_button(uint32_t* px, rect_t r, const char* label, int hot, int disabled) {
+    uint32_t bg = disabled ? COL_PANEL : (hot ? 0x005B780Cu : 0x006C8810u);
+    uint32_t fg = disabled ? COL_TEXT_DIS : (hot ? COL_TEXT_HOT : COL_WHITE);
+    fill_rect(px, 320, 200, r.x, r.y, r.w, r.h, bg);
+    frame_rect(px, 320, 200, r.x, r.y, r.w, r.h,
+               hot && !disabled ? COL_TEXT_HOT : COL_PANEL_HI,
+               COL_PANEL_LO);
+    draw_text_center(px, 320, 200, r.x + r.w / 2, r.y + (r.h - 7) / 2, label, fg, !disabled);
+}
+
+/* ---- layout rects per screen ----------------------------------------------- */
+
+static const rect_t r_menu_item[4] = {
+    { 72,  58, 176, 11 },   /* F1 HOST NEW GAME */
+    { 72,  71, 176, 11 },   /* F2 JOIN GAME */
+    { 72,  84, 176, 11 },   /* F3 RESUME HOSTED GAME */
+    { 72,  97, 176, 11 },   /* ESC BACK TO GAME */
+};
+static const rect_t r_menu_name = { 72, 126, 112, 13 };
+static const rect_t r_menu_port = { 194, 126, 54, 13 };
+
+static const rect_t r_join_addr = { 72,  70, 176, 13 };
+static const rect_t r_join_name = { 72, 100, 176, 13 };
+static const rect_t r_join_go   = { 72, 126,  84, 16 };
+static const rect_t r_join_back = { 164, 126,  84, 16 };
+
+static const rect_t r_lobby_rules = { 62, 130, 196, 13 };
+static const rect_t r_lobby_act1  = { 62, 148,  96, 16 };   /* START GAME / READY */
+static const rect_t r_lobby_act2  = { 164, 148,  94, 16 };  /* CANCEL / LEAVE */
+
+/* ---- screen rendering ------------------------------------------------------ */
+
+static const char* rules_label(uint32_t bits) {
+    if (bits == 0) return "RULES: 1994 CLASSIC";
+    uint32_t all = 0;
+    for (int i = 0; i < rule_count; i++) all |= rule_list[i].bit;
+    if (bits == all) return "RULES: MODERN (ALL ON)";
+    return "RULES: CUSTOM (F10)";
+}
+
+void lobby_draw(uint32_t* px, int* w, int* h) {
+    *w = 320; *h = 200;
+    draw_backdrop(px);
+    int mx = (int)cur_x, my = (int)cur_y;
+
+    if (screen == SCR_MENU) {
+        int last = net_last_hosted();
+        char resume_lbl[32];
+        if (last) snprintf(resume_lbl, sizeof resume_lbl, "F3  RESUME %dP GAME", last);
+        else snprintf(resume_lbl, sizeof resume_lbl, "F3  RESUME HOSTED");
+        const char* labels[4] = {
+            "F1  HOST NEW GAME",
+            "F2  JOIN GAME",
+            resume_lbl,
+            "ESC BACK TO GAME",
+        };
+        int hov = -1;
+        for (int i = 0; i < 4; i++) if (in_rect(mx, my, r_menu_item[i])) hov = i;
+        for (int i = 0; i < 4; i++) {
+            int dis = (i == 2 && !last);
+            int hot = !dis && (hov >= 0 ? hov == i : sel == i);
+            uint32_t col = dis ? COL_TEXT_DIS : (hot ? COL_TEXT_HOT : COL_TEXT_DIM);
+            draw_text(px, 320, 200, r_menu_item[i].x, r_menu_item[i].y + 2, labels[i], col);
+        }
+        draw_field(px, r_menu_name, "YOUR NAME", player_name, focus_field == 0);
+        draw_field(px, r_menu_port, "PORT", port_str, focus_field == 1);
+        draw_text_center(px, 320, 200, 160, 150, "UP TO 4 PLAYERS OVER TCP", COL_TEXT_DIM, 0);
+    } else if (screen == SCR_JOIN_FORM) {
+        draw_field(px, r_join_addr, "HOST ADDRESS (IP OR IP:PORT)", join_addr, focus_field == 0);
+        draw_field(px, r_join_name, "YOUR NAME", player_name, focus_field == 1);
+        draw_button(px, r_join_go, dialing ? "DIALING..." : "CONNECT",
+                    in_rect(mx, my, r_join_go) || (focus_field < 0 && sel == 0), dialing);
+        draw_button(px, r_join_back, "BACK",
+                    in_rect(mx, my, r_join_back) || (focus_field < 0 && sel == 1), 0);
+    } else if (screen == SCR_LOBBY) {
+        char hdr[48];
+        if (is_host) snprintf(hdr, sizeof hdr, "HOST PORT %d   PLAYERS %d/4", net_port, active_player_count());
+        else snprintf(hdr, sizeof hdr, "JOINED   PLAYERS %d/4", active_player_count());
+        draw_text_center(px, 320, 200, 160, 56, hdr, COL_YELLOW, 1);
+
+        /* 4 player slots */
+        for (int i = 0; i < 4; i++) {
+            int y = 69 + i * 14;
+            fill_rect(px, 320, 200, 62, y, 196, 12, slot_present[i] ? 0x006A8610u : COL_PANEL_IN);
+            frame_rect(px, 320, 200, 62, y, 196, 12, COL_PANEL_LO, COL_PANEL_HI);
+            char tag[8];
+            snprintf(tag, sizeof tag, "P%d", i + 1);
+            draw_text(px, 320, 200, 66, y + 3, tag, slot_present[i] ? COL_YELLOW : COL_TEXT_DIS);
+            if (slot_present[i]) {
+                char nm[20];
+                snprintf(nm, sizeof nm, "%s%s", slot_name[i], i == 0 ? " (HOST)" : "");
+                nm[17] = 0;
+                draw_text(px, 320, 200, 84, y + 3, nm, COL_WHITE);
+                draw_text(px, 320, 200, 214, y + 3, slot_ready[i] ? "READY" : "WAIT ",
+                          slot_ready[i] ? COL_TEXT_HOT : COL_YELLOW);
+            } else {
+                draw_text(px, 320, 200, 84, y + 3, "- OPEN SLOT -", COL_TEXT_DIS);
+            }
+        }
+
+        /* Rules bar (clickable by host to toggle Classic / Modern) */
+        draw_button(px, r_lobby_rules, rules_label(lobby_rules),
+                    is_host && in_rect(mx, my, r_lobby_rules), !is_host);
+
+        if (is_host) {
+            int can_start = active_player_count() >= 2;
+            draw_button(px, r_lobby_act1, "START GAME",
+                        can_start && (in_rect(mx, my, r_lobby_act1) || sel == 0), !can_start);
+            draw_button(px, r_lobby_act2, "CANCEL",
+                        in_rect(mx, my, r_lobby_act2) || sel == 1, 0);
+        } else {
+            draw_button(px, r_lobby_act1, my_ready ? "READY: YES" : "READY: NO",
+                        in_rect(mx, my, r_lobby_act1) || sel == 0, 0);
+            draw_button(px, r_lobby_act2, "LEAVE",
+                        in_rect(mx, my, r_lobby_act2) || sel == 1, 0);
+        }
+    }
+
+    if (status_msg[0])
+        draw_text_center(px, 320, 200, 160, 172, status_msg, status_err ? COL_ERR : COL_WHITE, 1);
+
+    draw_cursor(px, 320, 200, mx, my);
+}
+
+/* ---- main-menu overlay ("F7  MULTIPLAYER") --------------------------------- */
+
+static int rgb_bright(uint32_t c) {
+    int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+    return r + g + b;
+}
+
+/* Detect Theme Park's 320x200 main menu screen without touching guest memory:
+ * state word 0x4C6652 == 0, white left logo half, black right logo half, and
+ * uniform olive-green panel area below "F6  QUIT TO DOS". */
+static int is_original_main_menu(const uint32_t* px, int w, int h) {
+    if (w != 320 || h != 200 || net_n) return 0;
+    if (*(uint16_t*)dos32_mem(0x4C6652) != 0) return 0;
+    /* Sample white left of logo box, black right of logo box, olive panel below F6. */
+    if (rgb_bright(px[20 * 320 + 62]) < 600) return 0;
+    if (rgb_bright(px[20 * 320 + 250]) > 90) return 0;
+    uint32_t panel = px[148 * 320 + 160];
+    int pr = (panel >> 16) & 0xFF, pg = (panel >> 8) & 0xFF, pb = panel & 0xFF;
+    if (!(pg > pr && pg > pb + 40 && pr > 70 && pg > 100)) return 0;
+    return 1;
+}
+
+void lobby_overlay_main_menu(uint32_t* px, int w, int h) {
+    main_menu_visible = is_original_main_menu(px, w, h);
+    if (!main_menu_visible) { main_menu_hover = 0; return; }
+    int gx = *(uint16_t*)dos32_mem(0x4AECAC);
+    int gy = *(uint16_t*)dos32_mem(0x4AECAE);
+    if (gx >= 320) gx /= 2;   /* 640x400 mouse range -> 320x200 */
+    if (gy >= 200) gy /= 2;
+    main_menu_hover = (gx >= 86 && gx <= 232 && gy >= 133 && gy <= 144);
+    uint32_t col = main_menu_hover ? COL_TEXT_HOT : COL_TEXT_DIM;
+    draw_text(px, w, h, 89, 136, "F7  MULTIPLAYER", col);
+}
+
+/* ---- input handling (set-1 scancodes + relative mouse) --------------------- */
+
+static char scancode_to_char(int sc, int shift) {
+    static const char lower[58] = {
+        0, 0, '1','2','3','4','5','6','7','8','9','0','-','=', 0, 0,
+        'q','w','e','r','t','y','u','i','o','p','[',']', 0, 0,
+        'a','s','d','f','g','h','j','k','l',';','\'','`', 0, '\\',
+        'z','x','c','v','b','n','m',',','.','/', 0, '*', 0, ' '
+    };
+    static const char upper[58] = {
+        0, 0, '!','@','#','$','%','^','&','*','(',')','_','+', 0, 0,
+        'Q','W','E','R','T','Y','U','I','O','P','{','}', 0, 0,
+        'A','S','D','F','G','H','J','K','L',':','"','~', 0, '|',
+        'Z','X','C','V','B','N','M','<','>','?', 0, '*', 0, ' '
+    };
+    if (sc < 0 || sc >= 58) return 0;
+    return shift ? upper[sc] : lower[sc];
+}
+
+static void edit_buf(char* buf, size_t cap, int sc, int digits_only) {
+    size_t len = strlen(buf);
+    if (sc == 0x0E) {   /* Backspace */
+        if (len > 0) buf[len - 1] = 0;
+        return;
+    }
+    char ch = scancode_to_char(sc, shift_down);
+    if (!ch || len + 1 >= cap) return;
+    if (digits_only) {
+        if (ch >= '0' && ch <= '9') { buf[len] = ch; buf[len + 1] = 0; }
+        return;
+    }
+    if (isprint((unsigned char)ch)) {
+        buf[len] = (char)toupper((unsigned char)ch);
+        buf[len + 1] = 0;
+    }
+}
+
+static void trigger_resume(void) {
+    int last = net_last_hosted();
+    if (!last) { set_status("NO PREVIOUS HOSTED GAME TO RESUME", 1); return; }
+    save_prefs();
+    net_host_players = last;
+    net_resume = 1;
+    screen = SCR_CLOSED;
+    lobby_launch_players = last;
+    dos32_quit = 1;
+}
+
+static void toggle_host_rules(void) {
+    if (!is_host) return;
+    uint32_t all = 0;
+    for (int i = 0; i < rule_count; i++) all |= rule_list[i].bit;
+    lobby_rules = lobby_rules ? 0 : all;
+    tp_rules = lobby_rules;
+    rules_save(present_ini());
+    host_broadcast_state();
+}
+
+int lobby_active(void) { return screen != SCR_CLOSED; }
+
+void lobby_open(void) {
+    if (net_n) return;
+    load_prefs();
+    lobby_net_reset();
+    screen = SCR_MENU;
+    sel = 0;
+    focus_field = -1;
+    set_status("", 0);
+}
+
+void lobby_open_host(void) {
+    if (net_n) return;
+    load_prefs();
+    if (start_hosting() != 0) screen = SCR_MENU;
+}
+
+void lobby_open_join(void) {
+    if (net_n) return;
+    load_prefs();
+    lobby_net_reset();
+    screen = SCR_JOIN_FORM;
+    focus_field = 0;
+    sel = 0;
+    set_status("", 0);
+}
+
+void lobby_close(void) {
+    lobby_net_reset();
+    screen = SCR_CLOSED;
+    set_status("", 0);
+}
+
+int lobby_key(int sc, int down) {
+    if (sc == 0x2A || sc == 0x36) shift_down = down;
+
+    /* F7 opens the multiplayer menu anytime when not already in a network game. */
+    if (screen == SCR_CLOSED) {
+        if (down && sc == 0x41 && !net_n) { lobby_open(); return 1; }
+        return 0;
+    }
+
+    if (!down) return 1;
+
+    if (sc == 0x01) {   /* Esc */
+        if (screen == SCR_MENU) lobby_close();
+        else { lobby_net_reset(); screen = SCR_MENU; focus_field = -1; sel = 0; set_status("", 0); }
+        return 1;
+    }
+
+    if (screen == SCR_MENU) {
+        if (sc == 0x3B) { start_hosting(); return 1; }                      /* F1 */
+        if (sc == 0x3C) { lobby_open_join(); return 1; }                    /* F2 */
+        if (sc == 0x3D) { trigger_resume(); return 1; }                     /* F3 */
+        if (sc == 0x0F) {                                                   /* Tab */
+            focus_field = focus_field < 0 ? 0 : (focus_field == 0 ? 1 : -1);
+            return 1;
+        }
+        if (focus_field == 0) {
+            if (sc == 0x1C) { focus_field = -1; save_prefs(); return 1; }
+            edit_buf(player_name, sizeof player_name, sc, 0);
+            return 1;
+        }
+        if (focus_field == 1) {
+            if (sc == 0x1C) { focus_field = -1; save_prefs(); return 1; }
+            edit_buf(port_str, sizeof port_str, sc, 1);
+            return 1;
+        }
+        if (sc == 0xE048 || sc == 0x48) { sel = (sel + 3) % 4; return 1; }  /* Up */
+        if (sc == 0xE050 || sc == 0x50) { sel = (sel + 1) % 4; return 1; }  /* Down */
+        if (sc == 0x1C) {                                                   /* Enter */
+            if (sel == 0) start_hosting();
+            else if (sel == 1) lobby_open_join();
+            else if (sel == 2) trigger_resume();
+            else lobby_close();
+            return 1;
+        }
+        return 1;
+    }
+
+    if (screen == SCR_JOIN_FORM) {
+        if (sc == 0x0F) { focus_field = (focus_field + 1) % 2; return 1; }  /* Tab */
+        if (sc == 0xE048 || sc == 0x48) { focus_field = 0; return 1; }
+        if (sc == 0xE050 || sc == 0x50) { focus_field = 1; return 1; }
+        if (sc == 0x1C) { if (!dialing) start_joining(); return 1; }        /* Enter */
+        if (focus_field == 0) edit_buf(join_addr, sizeof join_addr, sc, 0);
+        else if (focus_field == 1) edit_buf(player_name, sizeof player_name, sc, 0);
+        return 1;
+    }
+
+    if (screen == SCR_LOBBY) {
+        if (sc == 0xE04B || sc == 0x4B || sc == 0xE04D || sc == 0x4D || sc == 0x0F) {
+            sel ^= 1; return 1;
+        }
+        if (sc == 0x1C || sc == 0x39) {   /* Enter or Space */
+            if (sel == 0) {
+                if (is_host) host_start_game();
+                else { my_ready = !my_ready; client_send_ready(); }
+            } else {
+                lobby_net_reset(); screen = SCR_MENU; sel = 0; set_status("", 0);
+            }
+            return 1;
+        }
+        return 1;
+    }
+
+    return 1;
+}
+
+int lobby_mouse_move(double dx, double dy, int buttons) {
+    int click = (buttons & 1) && !(prev_buttons & 1);
+    prev_buttons = buttons;
+
+    /* Clicking "F7  MULTIPLAYER" directly on the game's original main menu. */
+    if (screen == SCR_CLOSED) {
+        if (click && main_menu_visible && main_menu_hover && !net_n) {
+            lobby_open();
+            return 1;
+        }
+        return 0;
+    }
+
+    cur_x += dx; cur_y += dy;
+    if (cur_x < 0) cur_x = 0;
+    if (cur_x > 319) cur_x = 319;
+    if (cur_y < 0) cur_y = 0;
+    if (cur_y > 199) cur_y = 199;
+    int mx = (int)cur_x, my = (int)cur_y;
+    if (!click) return 1;
+
+    if (screen == SCR_MENU) {
+        focus_field = -1;
+        if (in_rect(mx, my, r_menu_name)) { focus_field = 0; return 1; }
+        if (in_rect(mx, my, r_menu_port)) { focus_field = 1; return 1; }
+        if (in_rect(mx, my, r_menu_item[0])) { start_hosting(); return 1; }
+        if (in_rect(mx, my, r_menu_item[1])) { lobby_open_join(); return 1; }
+        if (in_rect(mx, my, r_menu_item[2])) { trigger_resume(); return 1; }
+        if (in_rect(mx, my, r_menu_item[3])) { lobby_close(); return 1; }
+        return 1;
+    }
+
+    if (screen == SCR_JOIN_FORM) {
+        if (in_rect(mx, my, r_join_addr)) { focus_field = 0; return 1; }
+        if (in_rect(mx, my, r_join_name)) { focus_field = 1; return 1; }
+        if (in_rect(mx, my, r_join_go) && !dialing) { start_joining(); return 1; }
+        if (in_rect(mx, my, r_join_back)) { lobby_net_reset(); screen = SCR_MENU; focus_field = -1; set_status("", 0); return 1; }
+        return 1;
+    }
+
+    if (screen == SCR_LOBBY) {
+        if (is_host && in_rect(mx, my, r_lobby_rules)) { toggle_host_rules(); return 1; }
+        if (in_rect(mx, my, r_lobby_act1)) {
+            if (is_host) host_start_game();
+            else { my_ready = !my_ready; client_send_ready(); }
+            return 1;
+        }
+        if (in_rect(mx, my, r_lobby_act2)) {
+            lobby_net_reset(); screen = SCR_MENU; sel = 0; set_status("", 0);
+            return 1;
+        }
+        return 1;
+    }
+
+    return 1;
+}
