@@ -1143,7 +1143,13 @@ static int rgb_bright(uint32_t c) {
 
 static int rgb_olive(uint32_t c) {
     int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
-    return g > r && g > b + 50 && r > 70 && g > 100;
+    return g > r && g > b + 50 && r > 130 && g > 155 && b < 50;
+}
+
+static int rgb_menu_ink(uint32_t c) {
+    /* Matches Bullfrog F1..F6 text: normal ~(111,161,0) and hovered ~(72,164,46). */
+    int r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+    return r < 130 && g > 130 && (g - r) >= 30 && b < 70;
 }
 
 /* Exact 5-pixel-tall chunky Bullfrog main-menu glyphs matching F1..F6. */
@@ -1180,10 +1186,11 @@ static void draw_menu_text(uint32_t* px, int w, int h, int x, int y, const char*
 }
 
 /* Detect Theme Park's main menu screen visually (320x200 or doubled 640x400/640x480)
- * without relying on guest state words: white left / black right lower logo band
- * (y=47), copyright line directly under the logo (y=58), and open olive panel above
- * F1 (y=74) and below "F6  QUIT TO DOS" (y=144). Multi-point sampling resists cursor
- * occlusion and rejects title, name-prompt, park, and dialog screens. */
+ * without relying on guest state words: white/black logo band (y=47), copyright
+ * line under the logo (y=58), all six F1..F6 rows present at x=91 with an olive
+ * gutter at x=106, and a clear olive strip on the F7 row (y=135) and below (y=144).
+ * Rejects submenus (Setup New Park, Load Game, Credits, etc.) that reuse the logo
+ * and olive panel, while tolerating mouse cursor occlusion over any single probe. */
 static int is_original_main_menu(const uint32_t* px, int w, int h, int* out_scale) {
     int s = (w == 320 && h == 200) ? 1 : (w == 640 && (h == 400 || h == 480)) ? 2 : 0;
     if (!s || net_n) return 0;
@@ -1201,6 +1208,23 @@ static int is_original_main_menu(const uint32_t* px, int w, int h, int* out_scal
     for (int x = 90; x <= 230; x++)
         if (rgb_bright(px[(58 * s) * w + x * s]) >= 500) copy_w++;
     if (copy_w < 20) return 0;
+    /* Verify the six F1..F6 stems (x=91) and the olive gutter (x=106) beside them. */
+    static const int fy[6] = { 87, 95, 103, 111, 119, 127 };
+    int f_hits = 0, g_hits = 0, f56_hits = 0;
+    for (int i = 0; i < 6; i++) {
+        if (rgb_menu_ink(px[(fy[i] * s) * w + 91 * s])) {
+            f_hits++;
+            if (i >= 4) f56_hits++;
+        }
+        if (rgb_olive(px[(fy[i] * s) * w + 106 * s])) g_hits++;
+    }
+    if (f_hits < 5 || f56_hits < 1 || g_hits < 5) return 0;
+    /* Verify the F7 row itself is blank olive panel before drawing over it. */
+    static const int fx7[4] = { 91, 115, 145, 175 };
+    int f7_clear = 0;
+    for (int i = 0; i < 4; i++)
+        if (rgb_olive(px[(135 * s) * w + fx7[i] * s])) f7_clear++;
+    if (f7_clear < 3) return 0;
     *out_scale = s;
     return 1;
 }
