@@ -31,11 +31,6 @@ int  lobby_key(int sc, int down);
 int  lobby_mouse_move(double dx, double dy, int buttons);
 void lobby_tick(void);
 
-/* Post-lobby auto-advance hook (called from main.c's 70 Hz on_retrace):
- * after Start Game launches -m<N>, automatically skips the title screen,
- * types the player's lobby nickname, and presses F1 into Setup New Theme Park. */
-void lobby_auto_tick(void);
-
 /* Handoff to main.c's game_thread:
  * Set to 2..4 when a lobby match is ready to launch (sockets already adopted
  * by net.c via net_adopt_lobby, or net_resume set for Resume). main.c consumes

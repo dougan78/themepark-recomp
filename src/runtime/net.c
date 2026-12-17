@@ -620,8 +620,10 @@ int net_enabled(void) { return lobby_adopted || net_host_players || net_join[0];
 /* 0x4393BE: called by the command line's -m. */
 void net_start(void (*lifted)(void)) {
     if (!net_enabled()) { fprintf(stderr, "themepark: -m needs --host N or --join ADDR\n"); ret(0xFFFFFFFFu); return; }
+    int adopted = lobby_adopted;
     if (lobby_adopted) lobby_adopted = 0;
     else connect_all();
+    fprintf(stderr, "themepark: network: net_start (adopted=%d, player %d of %d)\n", adopted, net_me + 1, net_n);
     M8(PLAYERS) = (uint8_t)net_n;   /* a joining machine learns the count from the host */
     lifted();                       /* the game's set-up: its session blocks and buffers */
 }
@@ -631,6 +633,7 @@ void net_present(void (*lifted)(void)) { (void)lifted; ret(0); }
 /* 0x439414(players): the sessions are the links already made. */
 void net_connect(void (*lifted)(void)) {
     (void)lifted;
+    fprintf(stderr, "themepark: network: net_connect (player %d of %d)\n", net_me + 1, net_n);
     M16(NET_N) = (uint16_t)net_n;
     M16(NET_ME) = (uint16_t)net_me;
     M8(NET_DONE) = 1;
