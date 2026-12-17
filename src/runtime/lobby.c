@@ -1146,8 +1146,37 @@ static int rgb_olive(uint32_t c) {
     return g > r && g > b + 50 && r > 70 && g > 100;
 }
 
-static void draw_text_scaled(uint32_t* px, int w, int h, int x, int y, const char* s, uint32_t c, int scale) {
-    for (; *s; s++, x += 6 * scale) draw_char(px, w, h, x, y, *s, c, scale);
+/* Exact 5-pixel-tall chunky Bullfrog main-menu glyphs matching F1..F6. */
+static int draw_menu_glyph(uint32_t* px, int w, int h, int x, int y, char ch, uint32_t c, int s) {
+    static const struct { char ch; int gw; uint8_t rows[5]; } glyphs[] = {
+        /* 5-wide glyphs use bits 4..0; 7-wide 'M' uses bits 6..0. */
+        { 'F', 5, { 0x1F, 0x1C, 0x1E, 0x1C, 0x1C } },
+        { '7', 5, { 0x1F, 0x03, 0x07, 0x0E, 0x0E } },
+        { 'M', 7, { 0x71, 0x7B, 0x75, 0x71, 0x71 } },
+        { 'U', 5, { 0x1D, 0x1D, 0x1D, 0x1D, 0x0E } },
+        { 'L', 5, { 0x1C, 0x1C, 0x1C, 0x1C, 0x1F } },
+        { 'T', 5, { 0x1F, 0x0E, 0x0E, 0x0E, 0x0E } },
+        { 'I', 5, { 0x1F, 0x0E, 0x0E, 0x0E, 0x1F } },
+        { 'P', 5, { 0x1E, 0x1D, 0x1E, 0x1C, 0x1C } },
+        { 'A', 5, { 0x0E, 0x1D, 0x1F, 0x1D, 0x1D } },
+        { 'Y', 5, { 0x1D, 0x1D, 0x0E, 0x0E, 0x0E } },
+        { 'E', 5, { 0x1F, 0x1C, 0x1E, 0x1C, 0x1F } },
+        { 'R', 5, { 0x1E, 0x1D, 0x1E, 0x1D, 0x1D } },
+    };
+    for (size_t i = 0; i < sizeof(glyphs) / sizeof(glyphs[0]); i++) {
+        if (glyphs[i].ch != ch) continue;
+        int gw = glyphs[i].gw;
+        for (int r = 0; r < 5; r++)
+            for (int b = 0; b < gw; b++)
+                if (glyphs[i].rows[r] & (1 << (gw - 1 - b)))
+                    fill_rect(px, w, h, x + b * s, y + r * s, s, s, c);
+        return (gw + 1) * s;
+    }
+    return 6 * s;
+}
+
+static void draw_menu_text(uint32_t* px, int w, int h, int x, int y, const char* str, uint32_t c, int s) {
+    for (; *str; str++) x += draw_menu_glyph(px, w, h, x, y, *str, c, s);
 }
 
 /* Detect Theme Park's main menu screen visually (320x200 or doubled 640x400/640x480)
@@ -1184,11 +1213,12 @@ void lobby_overlay_main_menu(uint32_t* px, int w, int h) {
     int gy = *(uint16_t*)dos32_mem(0x4AECAE);
     if (gx >= 320) gx /= 2;   /* 640x400 mouse range -> 320x200 */
     if (gy >= 200) gy /= 2;
-    main_menu_hover = (gx >= 86 && gx <= 232 && gy >= 131 && gy <= 141);
-    uint32_t col = main_menu_hover ? COL_TEXT_HOT : 0x00608C00u;
+    main_menu_hover = (gx >= 88 && gx <= 190 && gy >= 131 && gy <= 140);
+    /* Exact Bullfrog main-menu colors: normal olive-green, hovered emerald-green. */
+    uint32_t col = main_menu_hover ? 0x0048A42Eu : 0x006FA100u;
     /* Align directly under F1..F6 (key at x=90, label at x=114, 8px below F6 at y=125). */
-    draw_text_scaled(px, w, h, 90 * s, 133 * s, "F7", col, s);
-    draw_text_scaled(px, w, h, 114 * s, 133 * s, "MULTIPLAYER", col, s);
+    draw_menu_text(px, w, h, 90 * s, 133 * s, "F7", col, s);
+    draw_menu_text(px, w, h, 114 * s, 133 * s, "MULTIPLAYER", col, s);
 }
 
 /* ---- input handling (set-1 scancodes + relative mouse) --------------------- */
