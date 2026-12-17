@@ -1233,13 +1233,12 @@ void lobby_overlay_main_menu(uint32_t* px, int w, int h) {
     int s = 1;
     main_menu_visible = is_original_main_menu(px, w, h, &s);
     if (!main_menu_visible) { main_menu_hover = 0; return; }
-    int gx = *(uint16_t*)dos32_mem(0x4AECAC);
-    int gy = *(uint16_t*)dos32_mem(0x4AECAE);
-    if (gx >= 320) gx /= 2;   /* 640x400 mouse range -> 320x200 */
-    if (gy >= 200) gy /= 2;
-    main_menu_hover = (gx >= 88 && gx <= 190 && gy >= 131 && gy <= 140);
-    /* Exact Bullfrog main-menu colors: normal olive-green, hovered emerald-green. */
-    uint32_t col = main_menu_hover ? 0x0048A42Eu : 0x006FA100u;
+    /* Theme Park keeps menu mouse coordinates in 640x400 units even in 320x200. */
+    int gx = (int)(*(uint16_t*)dos32_mem(0x4AECAC)) / 2;
+    int gy = (int)(*(uint16_t*)dos32_mem(0x4AECAE)) / 2;
+    main_menu_hover = (gx >= 86 && gx <= 232 && gy >= 131 && gy <= 139);
+    /* Exact Bullfrog main-menu colors: normal olive-green, hovered white. */
+    uint32_t col = main_menu_hover ? COL_WHITE : 0x006FA100u;
     /* Align directly under F1..F6 (key at x=90, label at x=114, 8px below F6 at y=125). */
     draw_menu_text(px, w, h, 90 * s, 133 * s, "F7", col, s);
     draw_menu_text(px, w, h, 114 * s, 133 * s, "MULTIPLAYER", col, s);
