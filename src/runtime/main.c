@@ -165,9 +165,6 @@ static void on_retrace(void) {
      * first time a park opens. Menus stay 320x200, as the game draws them. */
     if (frame_no == game_frame0 + 1 && start_hires && game_frame0 >= 0) *dos32_mem(0x4A1510) = 1;
     run_events();
-#ifndef __3DS__
-    lobby_auto_tick();
-#endif
 #ifdef RECOMP_TRACE
     {   /* the trace build: TP_TRACE=T0,T1 */
         extern int trace_on; void trace_report(void);
