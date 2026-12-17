@@ -116,6 +116,49 @@ static int prev_buttons;
 static int main_menu_visible; /* detected 320x200 original main menu on last frame */
 static int main_menu_hover;   /* cursor over F7 MULTIPLAYER on the original main menu */
 
+/* Post-lobby auto-advance: after clicking Start Game (2-4 players), skip the
+ * title screen, type the player's lobby nickname, and press F1 into Setup New
+ * Theme Park so players land directly in park setup instead of the main menu. */
+enum {
+    AUTO_OFF = 0,
+    AUTO_WAIT_TITLE,
+    AUTO_CLICK_TITLE,
+    AUTO_WAIT_PROMPT,
+    AUTO_TYPE_NAME,
+    AUTO_WAIT_MENU,
+    AUTO_HOLD_F1,
+};
+static volatile int auto_stage;
+static int auto_resume_only;
+static int auto_timer;
+static int auto_total;
+static int auto_idx;
+static int auto_held_sc;
+static char auto_name[12];
+
+extern char state_note[128];
+extern volatile DWORD state_note_until;
+
+static void begin_auto_advance(const char* name, int resume_only) {
+    int j = 0;
+    if (name) {
+        for (int i = 0; name[i] && j < 10; i++) {
+            char c = (char)toupper((unsigned char)name[i]);
+            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '-')
+                auto_name[j++] = c;
+        }
+    }
+    while (j > 0 && auto_name[j - 1] == ' ') j--;
+    if (j == 0) { memcpy(auto_name, "PLAYER", 7); }
+    else auto_name[j] = 0;
+    auto_resume_only = resume_only;
+    auto_timer = 0;
+    auto_total = 0;
+    auto_idx = 0;
+    auto_held_sc = 0;
+    auto_stage = AUTO_WAIT_TITLE;
+}
+
 static char player_name[16] = "PLAYER 1";
 static char join_addr[64]   = "127.0.0.1";
 static char port_str[8]     = "7790";
@@ -486,6 +529,7 @@ static void host_start_game(void) {
     for (int i = 0; i < 4; i++) cli_sock[i] = INVALID_SOCKET;
 
     net_adopt_lobby(0, n, gid, lobby_rules, ls, adopted, compact_names);
+    begin_auto_advance(player_name, 0);
     screen = SCR_CLOSED;
     lobby_launch_players = n;
     dos32_quit = 1;
@@ -735,6 +779,7 @@ static void poll_client(void) {
         cli_sock[0] = INVALID_SOCKET;   /* ownership transferred to net.c */
         snprintf(net_join, sizeof net_join, "%s", join_addr);
         net_adopt_lobby(me, n, p.game_id, p.rules, (intptr_t)INVALID_SOCKET, links, p.names);
+        begin_auto_advance(player_name, 0);
         screen = SCR_CLOSED;
         lobby_launch_players = n;
         dos32_quit = 1;
@@ -1193,7 +1238,7 @@ static void draw_menu_text(uint32_t* px, int w, int h, int x, int y, const char*
  * and olive panel, while tolerating mouse cursor occlusion over any single probe. */
 static int is_original_main_menu(const uint32_t* px, int w, int h, int* out_scale) {
     int s = (w == 320 && h == 200) ? 1 : (w == 640 && (h == 400 || h == 480)) ? 2 : 0;
-    if (!s || net_n) return 0;
+    if (!s) return 0;
     int wk = 0, bk = 0, bot = 0, top = 0, copy_w = 0;
     static const int lx[3] = { 70, 100, 130 };
     static const int rx[3] = { 185, 215, 245 };
@@ -1232,7 +1277,7 @@ static int is_original_main_menu(const uint32_t* px, int w, int h, int* out_scal
 void lobby_overlay_main_menu(uint32_t* px, int w, int h) {
     int s = 1;
     main_menu_visible = is_original_main_menu(px, w, h, &s);
-    if (!main_menu_visible) { main_menu_hover = 0; return; }
+    if (!main_menu_visible || net_n) { main_menu_hover = 0; return; }
     /* Theme Park keeps menu mouse coordinates in 640x400 units even in 320x200. */
     int gx = (int)(*(uint16_t*)dos32_mem(0x4AECAC)) / 2;
     int gy = (int)(*(uint16_t*)dos32_mem(0x4AECAE)) / 2;
@@ -1242,6 +1287,141 @@ void lobby_overlay_main_menu(uint32_t* px, int w, int h) {
     /* Align directly under F1..F6 (key at x=90, label at x=114, 8px below F6 at y=125). */
     draw_menu_text(px, w, h, 90 * s, 133 * s, "F7", col, s);
     draw_menu_text(px, w, h, 114 * s, 133 * s, "MULTIPLAYER", col, s);
+}
+
+/* ---- post-lobby auto-advance into Setup New Theme Park --------------------- */
+
+static int char_to_scancode(char c) {
+    switch (c) {
+    case '1': return 0x02; case '2': return 0x03; case '3': return 0x04;
+    case '4': return 0x05; case '5': return 0x06; case '6': return 0x07;
+    case '7': return 0x08; case '8': return 0x09; case '9': return 0x0A;
+    case '0': return 0x0B; case '-': return 0x0C; case ' ': return 0x39;
+    case 'Q': return 0x10; case 'W': return 0x11; case 'E': return 0x12;
+    case 'R': return 0x13; case 'T': return 0x14; case 'Y': return 0x15;
+    case 'U': return 0x16; case 'I': return 0x17; case 'O': return 0x18;
+    case 'P': return 0x19;
+    case 'A': return 0x1E; case 'S': return 0x1F; case 'D': return 0x20;
+    case 'F': return 0x21; case 'G': return 0x22; case 'H': return 0x23;
+    case 'J': return 0x24; case 'K': return 0x25; case 'L': return 0x26;
+    case 'Z': return 0x2C; case 'X': return 0x2D; case 'C': return 0x2E;
+    case 'V': return 0x2F; case 'B': return 0x30; case 'N': return 0x31;
+    case 'M': return 0x32;
+    default:  return 0;
+    }
+}
+
+static void auto_stop(void) {
+    if (auto_held_sc) { dos32_key(auto_held_sc, 0); auto_held_sc = 0; }
+    auto_stage = AUTO_OFF;
+}
+
+void lobby_auto_tick(void) {
+    if (auto_stage == AUTO_OFF || lobby_active()) return;
+    if (++auto_total > 1400) { auto_stop(); return; }   /* 20 s safety cap */
+    uint16_t st = *(uint16_t*)dos32_mem(0x4C6652);
+
+    switch (auto_stage) {
+    case AUTO_WAIT_TITLE:
+        if (st == 0x66) {
+            if (++auto_timer >= 20) {
+                dos32_mouse(160, 100, 0);
+                auto_stage = AUTO_CLICK_TITLE;
+                auto_timer = 0;
+            }
+        } else if (st == 0x50 && !auto_resume_only) {
+            auto_stage = AUTO_WAIT_PROMPT;
+            auto_timer = 0;
+        }
+        break;
+
+    case AUTO_CLICK_TITLE:
+        auto_timer++;
+        if (auto_timer == 2) dos32_mouse(160, 100, 1);
+        else if (auto_timer == 8) dos32_mouse(160, 100, 0);
+        if (st != 0x66 && auto_timer >= 8) {
+            if (auto_resume_only) { auto_stop(); return; }
+            auto_stage = AUTO_WAIT_PROMPT;
+            auto_timer = 0;
+        } else if (auto_timer >= 42) {
+            auto_timer = 0;   /* retry click if title was still fading in */
+        }
+        break;
+
+    case AUTO_WAIT_PROMPT:
+        if (st == 0x50) {
+            if (++auto_timer >= 20) {
+                auto_stage = AUTO_TYPE_NAME;
+                auto_idx = 0;
+                auto_timer = 0;
+            }
+        } else if (main_menu_visible) {
+            auto_stage = AUTO_WAIT_MENU;
+            auto_timer = 0;
+        }
+        break;
+
+    case AUTO_TYPE_NAME:
+        if (st != 0x50) {
+            if (auto_held_sc) { dos32_key(auto_held_sc, 0); auto_held_sc = 0; }
+            auto_stage = AUTO_WAIT_MENU;
+            auto_timer = 0;
+            break;
+        }
+        auto_timer++;
+        if (auto_held_sc) {
+            int hold = (auto_held_sc == 0x1C) ? 8 : 4;
+            if (auto_timer >= hold) {
+                dos32_key(auto_held_sc, 0);
+                auto_held_sc = 0;
+                auto_timer = 0;
+            }
+            break;
+        }
+        if (auto_timer < 4) break;
+        if (auto_name[auto_idx]) {
+            int sc = char_to_scancode(auto_name[auto_idx++]);
+            if (sc) { dos32_key(sc, 1); auto_held_sc = sc; auto_timer = 0; }
+        } else {
+            dos32_key(0x1C, 1);   /* Enter -> main menu */
+            auto_held_sc = 0x1C;
+            auto_timer = 0;
+        }
+        break;
+
+    case AUTO_WAIT_MENU:
+        if (main_menu_visible) {
+            if (++auto_timer >= 15) {
+                dos32_key(0x3B, 1);   /* F1 -> Setup New Theme Park */
+                auto_held_sc = 0x3B;
+                auto_stage = AUTO_HOLD_F1;
+                auto_timer = 0;
+            }
+        } else {
+            auto_timer = 0;
+        }
+        break;
+
+    case AUTO_HOLD_F1:
+        auto_timer++;
+        if (auto_held_sc && auto_timer >= 10) {
+            dos32_key(auto_held_sc, 0);
+            auto_held_sc = 0;
+        }
+        if (!main_menu_visible && !auto_held_sc) {
+            if (net_n > 0) {
+                snprintf(state_note, sizeof state_note,
+                         "Multiplayer: Player %d of %d — pick your park & buy land",
+                         net_me + 1, net_n);
+                state_note_until = GetTickCount() + 15000;
+            }
+            auto_stop();
+        } else if (auto_timer >= 55 && !auto_held_sc) {
+            auto_stage = AUTO_WAIT_MENU;   /* retry F1 if main menu was still fading in */
+            auto_timer = 0;
+        }
+        break;
+    }
 }
 
 /* ---- input handling (set-1 scancodes + relative mouse) --------------------- */
@@ -1287,6 +1467,7 @@ static void trigger_resume(void) {
     save_prefs();
     net_host_players = last;
     net_resume = 1;
+    begin_auto_advance(player_name, 1);
     screen = SCR_CLOSED;
     lobby_launch_players = last;
     dos32_quit = 1;

@@ -519,6 +519,8 @@ void net_adopt_lobby(int me, int n, uint32_t gid, uint32_t rules,
     LeaveCriticalSection(&lk);
 
     save_last();
+    snprintf(state_note, sizeof state_note, "Multiplayer: Player %d of %d — starting game...", net_me + 1, net_n);
+    state_note_until = GetTickCount() + 15000;
     fprintf(stderr, "themepark: network: lobby launch as player %d of %d (rules %#x)\n",
             net_me + 1, net_n, tp_rules);
 }

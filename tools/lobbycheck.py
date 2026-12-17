@@ -48,8 +48,12 @@ const rule_t rule_list[RULE_MAX] = {
 };
 const int rule_count = 2;
 volatile int dos32_quit = 0;
+char state_note[128] = "";
+volatile uint32_t state_note_until = 0;
 static uint8_t fake_mem[0x500000];
 uint8_t* dos32_mem(uint32_t va) { return fake_mem + (va & 0xFFFFFu); }
+void dos32_key(int sc, int down) { (void)sc; (void)down; }
+void dos32_mouse(int x, int y, int buttons) { (void)x; (void)y; (void)buttons; }
 int net_last_hosted(void) { return 0; }
 void rules_save(const char* ini) { (void)ini; }
 const char* present_ini(void) { return "/tmp/tp_lobbycheck.ini"; }
