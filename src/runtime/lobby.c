@@ -926,6 +926,7 @@ static const struct { char ch; int gw; uint8_t rows[5]; } tp_menu_glyphs[] = {
     { '8', 5, { 0x0E, 0x1D, 0x0E, 0x1D, 0x0E } },
     { '9', 5, { 0x0E, 0x1D, 0x0F, 0x07, 0x1E } },
     { '.', 2, { 0x00, 0x00, 0x00, 0x03, 0x03 } },
+    { ',', 2, { 0x00, 0x00, 0x01, 0x03, 0x02 } },
     { ':', 2, { 0x00, 0x03, 0x00, 0x03, 0x00 } },
     { '-', 4, { 0x00, 0x00, 0x0F, 0x00, 0x00 } },
     { '/', 4, { 0x03, 0x03, 0x06, 0x0C, 0x0C } },
@@ -1113,8 +1114,8 @@ static const rect_t r_menu_item[4] = {
     { 76,  89, 172, 9 },    /* F3 RESUME HOSTED GAME */
     { 76,  99, 172, 9 },    /* ESC BACK TO GAME */
 };
-static const rect_t r_menu_name = { 68, 121, 122, 11 };
-static const rect_t r_menu_port = { 196, 121, 56, 11 };
+static const rect_t r_menu_name = { 68, 119, 122, 11 };
+static const rect_t r_menu_port = { 196, 119, 56, 11 };
 
 static const rect_t r_join_addr = { 66,  74, 114, 11 };
 static const rect_t r_join_name = { 186, 74,  70, 11 };
@@ -1179,8 +1180,11 @@ void lobby_draw(uint32_t* px, int* w, int* h) {
         }
         draw_field(px, r_menu_name, "YOUR NAME", player_name, focus_field == 0);
         draw_field(px, r_menu_port, "PORT", port_str, focus_field == 1);
-        if (!status_msg[0])
-            draw_menu_text_center(px, 320, 200, 161, 143, "UP TO 4 PLAYERS OVER TCP", COL_TEXT_DIM, 0);
+        if (!status_msg[0]) {
+            draw_menu_text_center(px, 320, 200, 161, 136, "UP TO 4 PLAYERS OVER TCP.", COL_TEXT_DIM, 0);
+            draw_menu_text_center(px, 320, 200, 161, 143, "AFTER START: SETUP PARK, BUY LAND", COL_TEXT_DIM, 0);
+            draw_menu_text_center(px, 320, 200, 161, 150, "SEE WHO BUILDS THE BEST THEME PARK!", COL_TEXT_DIM, 0);
+        }
     } else if (screen == SCR_JOIN_FORM) {
         draw_field(px, r_join_addr, "HOST ADDRESS", join_addr, focus_field == 0);
         draw_field(px, r_join_name, "NAME", player_name, focus_field == 1);
