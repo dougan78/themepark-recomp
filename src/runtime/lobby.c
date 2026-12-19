@@ -104,7 +104,7 @@ enum {
     SCR_LOBBY,       /* 4-player lobby room (host or client) */
 };
 
-static int screen = SCR_CLOSED;
+static volatile int screen = SCR_CLOSED;
 static int is_host;
 static int my_slot;
 static int my_ready;
