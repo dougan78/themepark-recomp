@@ -104,14 +104,14 @@ enum {
     SCR_LOBBY,       /* 4-player lobby room (host or client) */
 };
 
-static int screen = SCR_CLOSED;
+static volatile int screen = SCR_CLOSED;
 static int is_host;
 static int my_slot;
 static int my_ready;
 static int sel;               /* keyboard-selected item index */
 static int focus_field;       /* editable text field index, or -1 */
 static int shift_down;
-static double cur_x = 160.0, cur_y = 48.0;
+static double cur_x = 160.0, cur_y = 136.0;
 static int prev_buttons;
 static int main_menu_visible; /* detected 320x200 original main menu on last frame */
 static int main_menu_hover;   /* cursor over F7 MULTIPLAYER on the original main menu */
@@ -377,6 +377,12 @@ static void poll_lan_discover(void) {
     }
 }
 
+static uint32_t all_rules_mask(void) {
+    uint32_t all = 0;
+    for (int i = 0; i < rule_count; i++) all |= rule_list[i].bit;
+    return all;
+}
+
 static int start_hosting(void) {
     net_init_once();
     lobby_net_reset();
@@ -417,7 +423,8 @@ static int start_hosting(void) {
     is_host = 1;
     my_slot = 0;
     my_ready = 1;
-    lobby_rules = tp_rules;
+    /* Default multiplayer lobbies to Modern (all on) unless Classic was chosen. */
+    lobby_rules = tp_rules ? tp_rules : (present_ini_int("net", "classic", 0) ? 0u : all_rules_mask());
     slot_present[0] = 1;
     slot_ready[0] = 1;
     snprintf(slot_name[0], sizeof slot_name[0], "%s", player_name[0] ? player_name : "PLAYER 1");
@@ -427,10 +434,10 @@ static int start_hosting(void) {
     focus_field = -1;
     if (net_port != want) {
         char msg[96];
-        snprintf(msg, sizeof msg, "PORT %d BUSY - HOSTING ON PORT %d", want, net_port);
+        snprintf(msg, sizeof msg, "PORT %d BUSY - USING %d", want, net_port);
         set_status(msg, 0);
     } else {
-        set_status("WAITING FOR PLAYERS (2-4 NEEDED)...", 0);
+        set_status("WAITING FOR PLAYERS (2-4)...", 0);
     }
     return 0;
 }
@@ -819,22 +826,38 @@ static const uint8_t font5x7[64][7] = {
     {0x00,0x00,0x00,0x00,0x00,0x00,0x1F}, /* '_' */
 };
 
-/* Theme Park 1994 main-menu palette (0x00RRGGBB). */
-#define COL_PANEL      0x0082A014u   /* main olive-lime panel */
-#define COL_PANEL_HI   0x0096B420u   /* raised highlight */
-#define COL_PANEL_LO   0x005B720Cu   /* recessed / bevel dark */
-#define COL_PANEL_IN   0x00495E08u   /* inset input field background */
-#define COL_TEXT_DIM   0x004A6209u   /* normal menu text (F1..F6) */
-#define COL_TEXT_HOT   0x002EE82Eu   /* hovered/selected menu text */
-#define COL_TEXT_DIS   0x00657D10u   /* disabled item */
+/* Theme Park 1994 main-menu palette (0x00RRGGBB), sampled from main-menu.png. */
+#define COL_PANEL      0x009BB411u   /* main-menu chartreuse-olive panel */
+#define COL_PANEL_HI   0x00ACC424u   /* subtle raised edge */
+#define COL_PANEL_LO   0x00799408u   /* subtle recessed edge */
+#define COL_PANEL_IN   0x00829D0Au   /* recessed input / open slot fill */
+#define COL_PANEL_ACT  0x008CA80Cu   /* button / occupied slot fill */
+#define COL_PANEL_HOT  0x00749608u   /* hovered button fill */
+#define COL_TEXT_DIM   0x006FA100u   /* normal main-menu text (F1..F6) */
+#define COL_TEXT_BTN   0x00385404u   /* crisp dark olive for button labels */
+#define COL_TEXT_HOT   0x0024962Au   /* hovered/selected main-menu green */
+#define COL_TEXT_DIS   0x00637A08u   /* disabled item / open slot text */
 #define COL_WHITE      0x00F8F8F8u   /* banner / header white */
 #define COL_BLACK      0x000A1404u   /* logo black */
-#define COL_YELLOW     0x00FFE448u   /* host badge / accent */
-#define COL_ERR        0x00FF5444u   /* error text */
-#define COL_SHADOW     0x002B3A05u   /* subtle text drop shadow */
+#define COL_YELLOW     0x00FFF060u   /* host badge / accent */
+#define COL_ERR        0x00D82418u   /* error text */
+#define COL_SHADOW     0x001E2804u   /* crisp text drop shadow */
+
+/* Clean cursor-free 320x200 snapshot of the real main menu when visible. */
+static uint32_t saved_menu_bg[320 * 200];
+static int has_menu_bg;
 
 static void put_px(uint32_t* px, int w, int h, int x, int y, uint32_t c) {
     if (x >= 0 && x < w && y >= 0 && y < h) px[y * w + x] = c;
+}
+
+static uint32_t blend_rgb(uint32_t a, uint32_t b, int num, int den) {
+    int ar = (a >> 16) & 0xFF, ag = (a >> 8) & 0xFF, ab = a & 0xFF;
+    int br = (b >> 16) & 0xFF, bg = (b >> 8) & 0xFF, bb = b & 0xFF;
+    int r = (ar * (den - num) + br * num) / den;
+    int g = (ag * (den - num) + bg * num) / den;
+    int bl = (ab * (den - num) + bb * num) / den;
+    return (uint32_t)((r << 16) | (g << 8) | bl);
 }
 
 static void fill_rect(uint32_t* px, int w, int h, int x, int y, int rw, int rh, uint32_t c) {
@@ -863,19 +886,100 @@ static void draw_char(uint32_t* px, int w, int h, int x, int y, char ch, uint32_
                 fill_rect(px, w, h, x + b * scale, y + r * scale, scale, scale, c);
 }
 
-static void draw_text(uint32_t* px, int w, int h, int x, int y, const char* s, uint32_t c) {
-    for (; *s; s++, x += 6) draw_char(px, w, h, x, y, *s, c, 1);
+/* Exact 5-pixel-tall chunky Bullfrog main-menu glyphs matching F1..F6. */
+static const struct { char ch; int gw; uint8_t rows[5]; } tp_menu_glyphs[] = {
+    { ' ', 3, { 0x00, 0x00, 0x00, 0x00, 0x00 } },
+    { 'A', 5, { 0x0E, 0x1D, 0x1F, 0x1D, 0x1D } },
+    { 'B', 5, { 0x1E, 0x1D, 0x1E, 0x1D, 0x1E } },
+    { 'C', 5, { 0x0E, 0x1D, 0x1C, 0x1D, 0x0E } },
+    { 'D', 5, { 0x1E, 0x1D, 0x1D, 0x1D, 0x1E } },
+    { 'E', 5, { 0x1F, 0x1C, 0x1E, 0x1C, 0x1F } },
+    { 'F', 5, { 0x1F, 0x1C, 0x1E, 0x1C, 0x1C } },
+    { 'G', 5, { 0x0E, 0x1C, 0x1D, 0x1D, 0x0F } },
+    { 'H', 5, { 0x1D, 0x1D, 0x1F, 0x1D, 0x1D } },
+    { 'I', 5, { 0x1F, 0x0E, 0x0E, 0x0E, 0x1F } },
+    { 'J', 5, { 0x07, 0x07, 0x07, 0x1D, 0x0E } },
+    { 'K', 5, { 0x1D, 0x1D, 0x1E, 0x1D, 0x1D } },
+    { 'L', 5, { 0x1C, 0x1C, 0x1C, 0x1C, 0x1F } },
+    { 'M', 7, { 0x71, 0x7B, 0x75, 0x71, 0x71 } },
+    { 'N', 5, { 0x1E, 0x1D, 0x1D, 0x1D, 0x1D } },
+    { 'O', 5, { 0x0E, 0x1D, 0x1D, 0x1D, 0x0E } },
+    { 'P', 5, { 0x1E, 0x1D, 0x1E, 0x1C, 0x1C } },
+    { 'Q', 5, { 0x0E, 0x1D, 0x1D, 0x1D, 0x1F } },
+    { 'R', 5, { 0x1E, 0x1D, 0x1E, 0x1D, 0x1D } },
+    { 'S', 5, { 0x0F, 0x1C, 0x0E, 0x07, 0x1E } },
+    { 'T', 5, { 0x1F, 0x0E, 0x0E, 0x0E, 0x0E } },
+    { 'U', 5, { 0x1D, 0x1D, 0x1D, 0x1D, 0x0E } },
+    { 'V', 5, { 0x1D, 0x1D, 0x1D, 0x0E, 0x04 } },
+    { 'W', 7, { 0x71, 0x71, 0x75, 0x7B, 0x71 } },
+    { 'X', 5, { 0x1D, 0x0E, 0x0E, 0x0E, 0x1D } },
+    { 'Y', 5, { 0x1D, 0x1D, 0x0E, 0x0E, 0x0E } },
+    { 'Z', 5, { 0x1F, 0x03, 0x0E, 0x1C, 0x1F } },
+    { '0', 5, { 0x0E, 0x1D, 0x1D, 0x1D, 0x0E } },
+    { '1', 5, { 0x0E, 0x1E, 0x0E, 0x0E, 0x1F } },
+    { '2', 5, { 0x1E, 0x07, 0x0E, 0x1C, 0x1F } },
+    { '3', 5, { 0x1E, 0x07, 0x0E, 0x07, 0x1E } },
+    { '4', 5, { 0x07, 0x0F, 0x17, 0x1F, 0x07 } },
+    { '5', 5, { 0x1F, 0x1C, 0x1E, 0x01, 0x1E } },
+    { '6', 5, { 0x0E, 0x1C, 0x1E, 0x1D, 0x0E } },
+    { '7', 5, { 0x1F, 0x03, 0x07, 0x0E, 0x0E } },
+    { '8', 5, { 0x0E, 0x1D, 0x0E, 0x1D, 0x0E } },
+    { '9', 5, { 0x0E, 0x1D, 0x0F, 0x07, 0x1E } },
+    { '.', 2, { 0x00, 0x00, 0x00, 0x03, 0x03 } },
+    { ',', 2, { 0x00, 0x00, 0x01, 0x03, 0x02 } },
+    { ':', 2, { 0x00, 0x03, 0x00, 0x03, 0x00 } },
+    { '-', 4, { 0x00, 0x00, 0x0F, 0x00, 0x00 } },
+    { '/', 4, { 0x03, 0x03, 0x06, 0x0C, 0x0C } },
+    { '(', 3, { 0x03, 0x06, 0x06, 0x06, 0x03 } },
+    { ')', 3, { 0x06, 0x03, 0x03, 0x03, 0x06 } },
+    { '!', 2, { 0x03, 0x03, 0x03, 0x00, 0x03 } },
+    { '?', 4, { 0x0E, 0x03, 0x06, 0x00, 0x06 } },
+    { '_', 4, { 0x00, 0x00, 0x00, 0x00, 0x0F } },
+    { '+', 4, { 0x00, 0x06, 0x0F, 0x06, 0x00 } },
+    { '[', 3, { 0x07, 0x06, 0x06, 0x06, 0x07 } },
+    { ']', 3, { 0x07, 0x03, 0x03, 0x03, 0x07 } },
+};
+
+static int draw_menu_glyph(uint32_t* px, int w, int h, int x, int y, char ch, uint32_t c, int s) {
+    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
+    for (size_t i = 0; i < sizeof(tp_menu_glyphs) / sizeof(tp_menu_glyphs[0]); i++) {
+        if (tp_menu_glyphs[i].ch != ch) continue;
+        int gw = tp_menu_glyphs[i].gw;
+        for (int r = 0; r < 5; r++)
+            for (int b = 0; b < gw; b++)
+                if (tp_menu_glyphs[i].rows[r] & (1 << (gw - 1 - b)))
+                    fill_rect(px, w, h, x + b * s, y + r * s, s, s, c);
+        return (gw + 1) * s;
+    }
+    return 4 * s;
 }
 
-static void draw_text_shadow(uint32_t* px, int w, int h, int x, int y, const char* s, uint32_t c) {
-    draw_text(px, w, h, x + 1, y + 1, s, COL_SHADOW);
-    draw_text(px, w, h, x, y, s, c);
+static int menu_text_width(const char* str, int s) {
+    int tw = 0;
+    for (; *str; str++) {
+        char ch = *str;
+        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
+        int adv = 4;
+        for (size_t i = 0; i < sizeof(tp_menu_glyphs) / sizeof(tp_menu_glyphs[0]); i++)
+            if (tp_menu_glyphs[i].ch == ch) { adv = tp_menu_glyphs[i].gw + 1; break; }
+        tw += adv * s;
+    }
+    return tw > 0 ? tw - s : 0;
 }
 
-static void draw_text_center(uint32_t* px, int w, int h, int cx, int y, const char* s, uint32_t c, int shadow) {
-    int tw = (int)strlen(s) * 6;
-    if (shadow) draw_text_shadow(px, w, h, cx - tw / 2, y, s, c);
-    else draw_text(px, w, h, cx - tw / 2, y, s, c);
+static void draw_menu_text(uint32_t* px, int w, int h, int x, int y, const char* str, uint32_t c, int s) {
+    for (; *str; str++) x += draw_menu_glyph(px, w, h, x, y, *str, c, s);
+}
+
+static void draw_menu_text_shadow(uint32_t* px, int w, int h, int x, int y, const char* str, uint32_t c) {
+    draw_menu_text(px, w, h, x + 1, y + 1, str, COL_SHADOW, 1);
+    draw_menu_text(px, w, h, x, y, str, c, 1);
+}
+
+static void draw_menu_text_center(uint32_t* px, int w, int h, int cx, int y, const char* str, uint32_t c, int shadow) {
+    int tw = menu_text_width(str, 1);
+    if (shadow) draw_menu_text_shadow(px, w, h, cx - tw / 2, y, str, c);
+    else draw_menu_text(px, w, h, cx - tw / 2, y, str, c, 1);
 }
 
 /* Iconic 11x13 pixel Theme Park pointing hand cursor. */
@@ -904,54 +1008,71 @@ static void draw_cursor(uint32_t* px, int w, int h, int cx, int cy) {
         }
 }
 
-/* Procedural Theme Park grass + flowers + raised olive panel + theme PARK banner. */
-static void draw_backdrop(uint32_t* px) {
-    static const uint32_t grass[4] = { 0x006A820Eu, 0x00769012u, 0x005F760Cu, 0x00809A16u };
-    for (int y = 0; y < 200; y++) {
-        for (int x = 0; x < 320; x++) {
-            uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u;
-            h = (h ^ (h >> 13)) * 1274126177u;
-            px[y * 320 + x] = grass[(h >> 16) & 3];
+/* Theme Park main-menu backdrop: reuses the live captured main-menu frame (grass,
+ * flowers, Bullfrog watermark, LIVECASH footer, authentic theme PARK plaque) when
+ * available, or draws a matching feathered panel at the exact same coordinates. */
+static void draw_backdrop(uint32_t* px, const char* subtitle) {
+    if (has_menu_bg) {
+        memcpy(px, saved_menu_bg, sizeof saved_menu_bg);
+        /* Cleanly clear only the panel interior below the theme PARK logo plaque. */
+        fill_rect(px, 320, 200, 59, 54, 206, 106, COL_PANEL);
+        for (int y = 54; y < 160; y++) {
+            px[y * 320 + 58]  = blend_rgb(px[y * 320 + 58],  COL_PANEL, 1, 2);
+            px[y * 320 + 265] = blend_rgb(px[y * 320 + 265], COL_PANEL, 1, 2);
         }
-    }
-    /* Small pixel flowers in the left grass margin (nod to main-menu.png). */
-    static const struct { int x, y; uint32_t pet, ctr; } fl[] = {
-        { 26, 14, 0x00E02820u, 0x00FFD830u },
-        { 14, 42, 0x004850E8u, 0x00FFE040u },
-        { 32, 34, 0x009838C8u, 0x00FFE040u },
-        { 40, 26, 0x00E87020u, 0x00FFF060u },
-        { 292, 24, 0x00E02820u, 0x00FFD830u },
-        { 286, 168, 0x004850E8u, 0x00FFE040u },
-    };
-    for (int i = 0; i < (int)(sizeof fl / sizeof fl[0]); i++) {
-        int fx = fl[i].x, fy = fl[i].y;
-        fill_rect(px, 320, 200, fx - 3, fy - 1, 7, 3, fl[i].pet);
-        fill_rect(px, 320, 200, fx - 1, fy - 3, 3, 7, fl[i].pet);
-        fill_rect(px, 320, 200, fx - 1, fy - 1, 3, 3, fl[i].ctr);
+        for (int x = 58; x <= 265; x++)
+            px[160 * 320 + x] = blend_rgb(px[160 * 320 + x], COL_PANEL, 1, 2);
+    } else {
+        static const uint32_t grass[4] = { 0x00859905u, 0x00748904u, 0x00677B03u, 0x0090A608u };
+        for (int y = 0; y < 200; y++) {
+            for (int x = 0; x < 320; x++) {
+                uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u;
+                h = (h ^ (h >> 13)) * 1274126177u;
+                px[y * 320 + x] = grass[(h >> 16) & 3];
+            }
+        }
+        static const struct { int x, y; uint32_t pet, ctr; } fl[] = {
+            { 26, 14, 0x00E02820u, 0x00FFD830u },
+            { 14, 42, 0x004850E8u, 0x00FFE040u },
+            { 32, 34, 0x009838C8u, 0x00FFE040u },
+            { 40, 26, 0x00E87020u, 0x00FFF060u },
+        };
+        for (int i = 0; i < (int)(sizeof fl / sizeof fl[0]); i++) {
+            int fx = fl[i].x, fy = fl[i].y;
+            fill_rect(px, 320, 200, fx - 3, fy - 1, 7, 3, fl[i].pet);
+            fill_rect(px, 320, 200, fx - 1, fy - 3, 3, 7, fl[i].pet);
+            fill_rect(px, 320, 200, fx - 1, fy - 1, 3, 3, fl[i].ctr);
+        }
+
+        /* Soft-feathered main-menu rectangle at exact bounds x=57..266, y=15..161. */
+        for (int y = 13; y <= 163; y++) {
+            for (int x = 55; x <= 268; x++) {
+                int dx = (x < 57) ? (57 - x) : (x > 266 ? x - 266 : 0);
+                int dy = (y < 15) ? (15 - y) : (y > 161 ? y - 161 : 0);
+                int d = dx > dy ? dx : dy;
+                if (d == 0) px[y * 320 + x] = COL_PANEL;
+                else if (d == 1) px[y * 320 + x] = blend_rgb(px[y * 320 + x], COL_PANEL, 2, 3);
+                else px[y * 320 + x] = blend_rgb(px[y * 320 + x], COL_PANEL, 1, 3);
+            }
+        }
+
+        /* Split black-and-white "theme PARK" logo plaque matching main-menu.png. */
+        fill_rect(px, 320, 200, 59, 17, 206, 36, COL_BLACK);
+        fill_rect(px, 320, 200, 60, 18, 204, 34, COL_WHITE);
+        fill_rect(px, 320, 200, 61, 19, 101, 32, COL_WHITE);
+        fill_rect(px, 320, 200, 162, 19, 101, 32, COL_BLACK);
+        const char* t1 = "THEME";
+        for (int i = 0; t1[i]; i++) {
+            draw_char(px, 320, 200, 74 + i * 15, 28, t1[i], COL_BLACK, 2);
+            draw_char(px, 320, 200, 75 + i * 15, 28, t1[i], COL_BLACK, 2);
+        }
+        const char* t2 = "PARK";
+        for (int i = 0; t2[i]; i++)
+            draw_char(px, 320, 200, 175 + i * 20, 28, t2[i], COL_WHITE, 2);
     }
 
-    /* Center olive panel with subtle shadow. */
-    fill_rect(px, 320, 200, 50, 12, 224, 178, 0x00485C08u);
-    fill_rect(px, 320, 200, 48, 10, 224, 178, COL_PANEL);
-    frame_rect(px, 320, 200, 48, 10, 224, 178, COL_PANEL_HI, COL_PANEL_LO);
-
-    /* Split black-and-white "theme PARK" logo box at the top of the panel. */
-    fill_rect(px, 320, 200, 54, 15, 212, 24, COL_WHITE);
-    fill_rect(px, 320, 200, 55, 16, 105, 22, COL_WHITE);
-    fill_rect(px, 320, 200, 160, 16, 105, 22, COL_BLACK);
-    frame_rect(px, 320, 200, 54, 15, 212, 24, COL_BLACK, COL_BLACK);
-    /* Bold "theme" on white left, crisp "P A R K" on black right. */
-    const char* t1 = "THEME";
-    for (int i = 0; t1[i]; i++) {
-        draw_char(px, 320, 200, 74 + i * 13, 20, t1[i], COL_BLACK, 2);
-        draw_char(px, 320, 200, 75 + i * 13, 20, t1[i], COL_BLACK, 2);
-    }
-    const char* t2 = "PARK";
-    for (int i = 0; t2[i]; i++)
-        draw_char(px, 320, 200, 174 + i * 20, 20, t2[i], COL_WHITE, 2);
-
-    /* White block subtitle directly under the logo box. */
-    draw_text_center(px, 320, 200, 160, 43, "MULTIPLAYER LOBBY", COL_WHITE, 1);
+    /* White shadowed header directly under the logo plaque (same y=56 as copyright). */
+    draw_menu_text_center(px, 320, 200, 161, 56, subtitle, COL_WHITE, 1);
 }
 
 /* ---- hit-testing helpers --------------------------------------------------- */
@@ -963,52 +1084,52 @@ static int in_rect(int x, int y, rect_t r) {
 }
 
 static void draw_field(uint32_t* px, rect_t r, const char* label, const char* val, int focused) {
-    draw_text(px, 320, 200, r.x, r.y - 9, label, focused ? COL_WHITE : COL_TEXT_DIM);
+    draw_menu_text(px, 320, 200, r.x, r.y - 7, label, focused ? COL_TEXT_HOT : COL_TEXT_DIM, 1);
     fill_rect(px, 320, 200, r.x, r.y, r.w, r.h, COL_PANEL_IN);
     frame_rect(px, 320, 200, r.x, r.y, r.w, r.h,
                focused ? COL_TEXT_HOT : COL_PANEL_LO,
                focused ? COL_TEXT_HOT : COL_PANEL_HI);
-    draw_text(px, 320, 200, r.x + 4, r.y + 3, val, COL_WHITE);
+    draw_menu_text(px, 320, 200, r.x + 3, r.y + 3, val, COL_WHITE, 1);
     if (focused && ((GetTickCount() / 400) & 1)) {
-        int cx = r.x + 4 + (int)strlen(val) * 6;
-        if (cx < r.x + r.w - 4) fill_rect(px, 320, 200, cx, r.y + 2, 4, 8, COL_TEXT_HOT);
+        int cx = r.x + 4 + menu_text_width(val, 1);
+        if (cx < r.x + r.w - 4) fill_rect(px, 320, 200, cx, r.y + 2, 3, 7, COL_WHITE);
     }
 }
 
 static void draw_button(uint32_t* px, rect_t r, const char* label, int hot, int disabled) {
-    uint32_t bg = disabled ? COL_PANEL : (hot ? 0x005B780Cu : 0x006C8810u);
-    uint32_t fg = disabled ? COL_TEXT_DIS : (hot ? COL_TEXT_HOT : COL_WHITE);
+    uint32_t bg = disabled ? COL_PANEL_IN : (hot ? COL_PANEL_HOT : COL_PANEL_ACT);
+    uint32_t fg = disabled ? COL_TEXT_DIS : (hot ? COL_WHITE : COL_TEXT_BTN);
     fill_rect(px, 320, 200, r.x, r.y, r.w, r.h, bg);
     frame_rect(px, 320, 200, r.x, r.y, r.w, r.h,
                hot && !disabled ? COL_TEXT_HOT : COL_PANEL_HI,
                COL_PANEL_LO);
-    draw_text_center(px, 320, 200, r.x + r.w / 2, r.y + (r.h - 7) / 2, label, fg, !disabled);
+    draw_menu_text_center(px, 320, 200, r.x + r.w / 2, r.y + (r.h - 5) / 2, label, fg, hot && !disabled);
 }
 
-/* ---- layout rects per screen ----------------------------------------------- */
+/* ---- layout rects per screen (strictly inside x=58..264, y=55..160) -------- */
 
 static const rect_t r_menu_item[4] = {
-    { 72,  58, 176, 11 },   /* F1 HOST NEW GAME */
-    { 72,  71, 176, 11 },   /* F2 JOIN GAME */
-    { 72,  84, 176, 11 },   /* F3 RESUME HOSTED GAME */
-    { 72,  97, 176, 11 },   /* ESC BACK TO GAME */
+    { 76,  69, 172, 9 },    /* F1 HOST NEW GAME */
+    { 76,  79, 172, 9 },    /* F2 JOIN GAME */
+    { 76,  89, 172, 9 },    /* F3 RESUME HOSTED GAME */
+    { 76,  99, 172, 9 },    /* ESC BACK TO GAME */
 };
-static const rect_t r_menu_name = { 72, 126, 112, 13 };
-static const rect_t r_menu_port = { 194, 126, 54, 13 };
+static const rect_t r_menu_name = { 68, 119, 122, 11 };
+static const rect_t r_menu_port = { 196, 119, 56, 11 };
 
-static const rect_t r_join_addr = { 62,  60, 114, 12 };
-static const rect_t r_join_name = { 182, 60,  76, 12 };
-static const rect_t r_join_go   = { 62,  77,  94, 14 };
-static const rect_t r_join_back = { 164, 77,  94, 14 };
+static const rect_t r_join_addr = { 66,  74, 114, 11 };
+static const rect_t r_join_name = { 186, 74,  70, 11 };
+static const rect_t r_join_go   = { 66,  89,  92, 11 };
+static const rect_t r_join_back = { 164, 89,  92, 11 };
 static const rect_t r_lan_row[3] = {
-    { 62, 108, 196, 13 },
-    { 62, 123, 196, 13 },
-    { 62, 138, 196, 13 },
+    { 66, 113, 190, 10 },
+    { 66, 124, 190, 10 },
+    { 66, 135, 190, 10 },
 };
 
-static const rect_t r_lobby_rules = { 62, 130, 196, 13 };
-static const rect_t r_lobby_act1  = { 62, 148,  96, 16 };   /* START GAME / READY */
-static const rect_t r_lobby_act2  = { 164, 148,  94, 16 };  /* CANCEL / LEAVE */
+static const rect_t r_lobby_rules = { 66, 116, 190, 11 };
+static const rect_t r_lobby_act1  = { 66, 131,  92, 12 };   /* START GAME / READY */
+static const rect_t r_lobby_act2  = { 164, 131, 92, 12 };   /* CANCEL / LEAVE */
 
 /* ---- screen rendering ------------------------------------------------------ */
 
@@ -1022,19 +1143,31 @@ static const char* rules_label(uint32_t bits) {
 
 void lobby_draw(uint32_t* px, int* w, int* h) {
     *w = 320; *h = 200;
-    draw_backdrop(px);
+    char hdr[48] = "MULTIPLAYER LOBBY";
+    if (screen == SCR_JOIN_FORM) {
+        snprintf(hdr, sizeof hdr, "JOIN NETWORK GAME");
+    } else if (screen == SCR_LOBBY) {
+        if (is_host && host_ip[0])
+            snprintf(hdr, sizeof hdr, "HOST %s:%d %d/4", host_ip, net_port, active_player_count());
+        else if (is_host)
+            snprintf(hdr, sizeof hdr, "HOST PORT %d  %d/4", net_port, active_player_count());
+        else
+            snprintf(hdr, sizeof hdr, "NETWORK LOBBY  %d/4", active_player_count());
+    }
+    draw_backdrop(px, hdr);
     int mx = (int)cur_x, my = (int)cur_y;
 
     if (screen == SCR_MENU) {
         int last = net_last_hosted();
         char resume_lbl[32];
-        if (last) snprintf(resume_lbl, sizeof resume_lbl, "F3  RESUME %dP GAME", last);
-        else snprintf(resume_lbl, sizeof resume_lbl, "F3  RESUME HOSTED");
+        if (last) snprintf(resume_lbl, sizeof resume_lbl, "RESUME %dP GAME", last);
+        else snprintf(resume_lbl, sizeof resume_lbl, "RESUME HOSTED");
+        const char* keys[4] = { "F1", "F2", "F3", "ESC" };
         const char* labels[4] = {
-            "F1  HOST NEW GAME",
-            "F2  JOIN GAME",
+            "HOST NEW GAME",
+            "JOIN GAME",
             resume_lbl,
-            "ESC BACK TO GAME",
+            "BACK TO GAME",
         };
         int hov = -1;
         for (int i = 0; i < 4; i++) if (in_rect(mx, my, r_menu_item[i])) hov = i;
@@ -1042,11 +1175,16 @@ void lobby_draw(uint32_t* px, int* w, int* h) {
             int dis = (i == 2 && !last);
             int hot = !dis && (hov >= 0 ? hov == i : sel == i);
             uint32_t col = dis ? COL_TEXT_DIS : (hot ? COL_TEXT_HOT : COL_TEXT_DIM);
-            draw_text(px, 320, 200, r_menu_item[i].x, r_menu_item[i].y + 2, labels[i], col);
+            draw_menu_text(px, 320, 200, r_menu_item[i].x,      r_menu_item[i].y + 2, keys[i], col, 1);
+            draw_menu_text(px, 320, 200, r_menu_item[i].x + 24, r_menu_item[i].y + 2, labels[i], col, 1);
         }
         draw_field(px, r_menu_name, "YOUR NAME", player_name, focus_field == 0);
         draw_field(px, r_menu_port, "PORT", port_str, focus_field == 1);
-        draw_text_center(px, 320, 200, 160, 150, "UP TO 4 PLAYERS OVER TCP", COL_TEXT_DIM, 0);
+        if (!status_msg[0]) {
+            draw_menu_text_center(px, 320, 200, 161, 136, "UP TO 4 PLAYERS OVER TCP.", COL_TEXT_DIM, 0);
+            draw_menu_text_center(px, 320, 200, 161, 143, "AFTER START: SETUP PARK, BUY LAND", COL_TEXT_DIM, 0);
+            draw_menu_text_center(px, 320, 200, 161, 150, "SEE WHO BUILDS THE BEST THEME PARK!", COL_TEXT_DIM, 0);
+        }
     } else if (screen == SCR_JOIN_FORM) {
         draw_field(px, r_join_addr, "HOST ADDRESS", join_addr, focus_field == 0);
         draw_field(px, r_join_name, "NAME", player_name, focus_field == 1);
@@ -1055,25 +1193,25 @@ void lobby_draw(uint32_t* px, int* w, int* h) {
         draw_button(px, r_join_back, "BACK",
                     in_rect(mx, my, r_join_back) || (focus_field < 0 && sel == 1), 0);
 
-        draw_text(px, 320, 200, 62, 97, "LAN LOBBIES (CLICK TO JOIN)", COL_YELLOW);
+        draw_menu_text(px, 320, 200, 66, 105, "LAN LOBBIES (CLICK TO JOIN)", COL_TEXT_DIM, 1);
         if (n_lan_games == 0) {
-            fill_rect(px, 320, 200, 62, 108, 196, 43, COL_PANEL_IN);
-            frame_rect(px, 320, 200, 62, 108, 196, 43, COL_PANEL_LO, COL_PANEL_HI);
-            draw_text_center(px, 320, 200, 160, 126, "SEARCHING LAN...", COL_TEXT_DIS, 0);
+            fill_rect(px, 320, 200, 66, 113, 190, 32, COL_PANEL_IN);
+            frame_rect(px, 320, 200, 66, 113, 190, 32, COL_PANEL_LO, COL_PANEL_HI);
+            draw_menu_text_center(px, 320, 200, 161, 127, "SEARCHING LAN...", COL_TEXT_DIS, 0);
         } else {
             for (int i = 0; i < 3; i++) {
                 rect_t r = r_lan_row[i];
                 if (i < n_lan_games) {
                     int hot = !dialing && in_rect(mx, my, r);
-                    fill_rect(px, 320, 200, r.x, r.y, r.w, r.h, hot ? 0x005B780Cu : 0x006A8610u);
+                    fill_rect(px, 320, 200, r.x, r.y, r.w, r.h, hot ? COL_PANEL_HOT : COL_PANEL_ACT);
                     frame_rect(px, 320, 200, r.x, r.y, r.w, r.h, hot ? COL_TEXT_HOT : COL_PANEL_HI, COL_PANEL_LO);
                     char line[64];
-                    snprintf(line, sizeof line, "%-9.9s %s:%u", lan_games[i].host_name, lan_games[i].ip, lan_games[i].port);
-                    line[26] = 0;
-                    draw_text(px, 320, 200, r.x + 4, r.y + 3, line, hot ? COL_TEXT_HOT : COL_WHITE);
+                    snprintf(line, sizeof line, "%-8.8s %s:%u", lan_games[i].host_name, lan_games[i].ip, lan_games[i].port);
+                    line[25] = 0;
+                    draw_menu_text(px, 320, 200, r.x + 3, r.y + 3, line, hot ? COL_WHITE : COL_WHITE, 1);
                     char cnt[8];
                     snprintf(cnt, sizeof cnt, "%u/%u", lan_games[i].count, lan_games[i].max_players);
-                    draw_text(px, 320, 200, r.x + r.w - 22, r.y + 3, cnt, COL_YELLOW);
+                    draw_menu_text(px, 320, 200, r.x + r.w - 20, r.y + 3, cnt, COL_YELLOW, 1);
                 } else {
                     fill_rect(px, 320, 200, r.x, r.y, r.w, r.h, COL_PANEL_IN);
                     frame_rect(px, 320, 200, r.x, r.y, r.w, r.h, COL_PANEL_LO, COL_PANEL_HI);
@@ -1081,32 +1219,23 @@ void lobby_draw(uint32_t* px, int* w, int* h) {
             }
         }
     } else if (screen == SCR_LOBBY) {
-        char hdr[48];
-        if (is_host && host_ip[0])
-            snprintf(hdr, sizeof hdr, "HOST %s:%d  %d/4", host_ip, net_port, active_player_count());
-        else if (is_host)
-            snprintf(hdr, sizeof hdr, "HOST PORT %d   PLAYERS %d/4", net_port, active_player_count());
-        else
-            snprintf(hdr, sizeof hdr, "JOINED   PLAYERS %d/4", active_player_count());
-        draw_text_center(px, 320, 200, 160, 56, hdr, COL_YELLOW, 1);
-
         /* 4 player slots */
         for (int i = 0; i < 4; i++) {
-            int y = 69 + i * 14;
-            fill_rect(px, 320, 200, 62, y, 196, 12, slot_present[i] ? 0x006A8610u : COL_PANEL_IN);
-            frame_rect(px, 320, 200, 62, y, 196, 12, COL_PANEL_LO, COL_PANEL_HI);
+            int y = 68 + i * 11;
+            fill_rect(px, 320, 200, 66, y, 190, 10, slot_present[i] ? COL_PANEL_ACT : COL_PANEL_IN);
+            frame_rect(px, 320, 200, 66, y, 190, 10, COL_PANEL_LO, COL_PANEL_HI);
             char tag[8];
             snprintf(tag, sizeof tag, "P%d", i + 1);
-            draw_text(px, 320, 200, 66, y + 3, tag, slot_present[i] ? COL_YELLOW : COL_TEXT_DIS);
+            draw_menu_text(px, 320, 200, 70, y + 3, tag, slot_present[i] ? COL_YELLOW : COL_TEXT_DIS, 1);
             if (slot_present[i]) {
                 char nm[20];
                 snprintf(nm, sizeof nm, "%s%s", slot_name[i], i == 0 ? " (HOST)" : "");
-                nm[17] = 0;
-                draw_text(px, 320, 200, 84, y + 3, nm, COL_WHITE);
-                draw_text(px, 320, 200, 214, y + 3, slot_ready[i] ? "READY" : "WAIT ",
-                          slot_ready[i] ? COL_TEXT_HOT : COL_YELLOW);
+                nm[16] = 0;
+                draw_menu_text(px, 320, 200, 86, y + 3, nm, COL_WHITE, 1);
+                draw_menu_text(px, 320, 200, 222, y + 3, slot_ready[i] ? "READY" : "WAIT",
+                               slot_ready[i] ? COL_TEXT_HOT : COL_YELLOW, 1);
             } else {
-                draw_text(px, 320, 200, 84, y + 3, "- OPEN SLOT -", COL_TEXT_DIS);
+                draw_menu_text(px, 320, 200, 86, y + 3, "- OPEN SLOT -", COL_TEXT_DIS, 1);
             }
         }
 
@@ -1129,7 +1258,7 @@ void lobby_draw(uint32_t* px, int* w, int* h) {
     }
 
     if (status_msg[0])
-        draw_text_center(px, 320, 200, 160, 172, status_msg, status_err ? COL_ERR : COL_WHITE, 1);
+        draw_menu_text_center(px, 320, 200, 161, 149, status_msg, status_err ? COL_ERR : COL_WHITE, 1);
 
     draw_cursor(px, 320, 200, mx, my);
 }
@@ -1152,37 +1281,23 @@ static int rgb_menu_ink(uint32_t c) {
     return r < 130 && g > 130 && (g - r) >= 30 && b < 70;
 }
 
-/* Exact 5-pixel-tall chunky Bullfrog main-menu glyphs matching F1..F6. */
-static int draw_menu_glyph(uint32_t* px, int w, int h, int x, int y, char ch, uint32_t c, int s) {
-    static const struct { char ch; int gw; uint8_t rows[5]; } glyphs[] = {
-        /* 5-wide glyphs use bits 4..0; 7-wide 'M' uses bits 6..0. */
-        { 'F', 5, { 0x1F, 0x1C, 0x1E, 0x1C, 0x1C } },
-        { '7', 5, { 0x1F, 0x03, 0x07, 0x0E, 0x0E } },
-        { 'M', 7, { 0x71, 0x7B, 0x75, 0x71, 0x71 } },
-        { 'U', 5, { 0x1D, 0x1D, 0x1D, 0x1D, 0x0E } },
-        { 'L', 5, { 0x1C, 0x1C, 0x1C, 0x1C, 0x1F } },
-        { 'T', 5, { 0x1F, 0x0E, 0x0E, 0x0E, 0x0E } },
-        { 'I', 5, { 0x1F, 0x0E, 0x0E, 0x0E, 0x1F } },
-        { 'P', 5, { 0x1E, 0x1D, 0x1E, 0x1C, 0x1C } },
-        { 'A', 5, { 0x0E, 0x1D, 0x1F, 0x1D, 0x1D } },
-        { 'Y', 5, { 0x1D, 0x1D, 0x0E, 0x0E, 0x0E } },
-        { 'E', 5, { 0x1F, 0x1C, 0x1E, 0x1C, 0x1F } },
-        { 'R', 5, { 0x1E, 0x1D, 0x1E, 0x1D, 0x1D } },
-    };
-    for (size_t i = 0; i < sizeof(glyphs) / sizeof(glyphs[0]); i++) {
-        if (glyphs[i].ch != ch) continue;
-        int gw = glyphs[i].gw;
-        for (int r = 0; r < 5; r++)
-            for (int b = 0; b < gw; b++)
-                if (glyphs[i].rows[r] & (1 << (gw - 1 - b)))
-                    fill_rect(px, w, h, x + b * s, y + r * s, s, s, c);
-        return (gw + 1) * s;
+/* Capture a clean 320x200 snapshot of the real main menu framebuffer (skipping
+ * pixels under the hand cursor after the first frame so it self-heals cleanly). */
+static void capture_menu_bg(const uint32_t* px, int w, int s, int gx, int gy) {
+    if (!has_menu_bg) {
+        for (int y = 0; y < 200; y++)
+            for (int x = 0; x < 320; x++)
+                saved_menu_bg[y * 320 + x] = px[(y * s) * w + (x * s)];
+        has_menu_bg = 1;
+        return;
     }
-    return 6 * s;
-}
-
-static void draw_menu_text(uint32_t* px, int w, int h, int x, int y, const char* str, uint32_t c, int s) {
-    for (; *str; str++) x += draw_menu_glyph(px, w, h, x, y, *str, c, s);
+    for (int y = 0; y < 200; y++) {
+        int in_cy = (y >= gy - 6 && y <= gy + 20);
+        for (int x = 0; x < 320; x++) {
+            if (in_cy && x >= gx - 10 && x <= gx + 18) continue;
+            saved_menu_bg[y * 320 + x] = px[(y * s) * w + (x * s)];
+        }
+    }
 }
 
 /* Detect Theme Park's main menu screen visually (320x200 or doubled 640x400/640x480)
@@ -1229,42 +1344,18 @@ static int is_original_main_menu(const uint32_t* px, int w, int h, int* out_scal
     return 1;
 }
 
-static void draw_banner_text(uint32_t* px, int w, int h, int cx, int y, const char* str, uint32_t c, int s) {
-    int tw = (int)strlen(str) * 6 * s;
-    int x = cx - tw / 2;
-    for (int i = 0; str[i]; i++) {
-        draw_char(px, w, h, x + i * 6 * s + s, y + s, str[i], COL_SHADOW, s);
-        draw_char(px, w, h, x + i * 6 * s,     y,     str[i], c, s);
-    }
-}
-
 void lobby_overlay_main_menu(uint32_t* px, int w, int h) {
+    if (net_n) { main_menu_visible = 0; main_menu_hover = 0; return; }
     int s = 1;
     main_menu_visible = is_original_main_menu(px, w, h, &s);
-    if (net_n) {
-        main_menu_hover = 0;
-        int bs = (w >= 640) ? 2 : 1;
-        char msg[48];
-        if (main_menu_visible) {
-            snprintf(msg, sizeof msg, "MP P%d/%d - PICK F1 TO START", net_me + 1, net_n);
-            draw_banner_text(px, w, h, 160 * s, 136 * s, msg, COL_YELLOW, s);
-        } else {
-            uint16_t st = *(uint16_t*)dos32_mem(0x4C6652);
-            if (st == 0x66 || st == 0x50) {
-                snprintf(msg, sizeof msg, "MULTIPLAYER P%d/%d CONNECTED", net_me + 1, net_n);
-                fill_rect(px, w, h, 0, 0, w, 12 * bs, COL_PANEL_IN);
-                draw_banner_text(px, w, h, w / 2, 3 * bs, msg, COL_YELLOW, bs);
-            }
-        }
-        return;
-    }
     if (!main_menu_visible) { main_menu_hover = 0; return; }
     /* Theme Park keeps menu mouse coordinates in 640x400 units even in 320x200. */
     int gx = (int)(*(uint16_t*)dos32_mem(0x4AECAC)) / 2;
     int gy = (int)(*(uint16_t*)dos32_mem(0x4AECAE)) / 2;
+    capture_menu_bg(px, w, s, gx, gy);
     main_menu_hover = (gx >= 86 && gx <= 232 && gy >= 131 && gy <= 139);
-    /* Exact Bullfrog main-menu colors: normal olive-green, hovered white. */
-    uint32_t col = main_menu_hover ? COL_WHITE : 0x006FA100u;
+    /* Exact Bullfrog main-menu colors: normal olive-green, hovered emerald green. */
+    uint32_t col = main_menu_hover ? COL_TEXT_HOT : COL_TEXT_DIM;
     /* Align directly under F1..F6 (key at x=90, label at x=114, 8px below F6 at y=125). */
     draw_menu_text(px, w, h, 90 * s, 133 * s, "F7", col, s);
     draw_menu_text(px, w, h, 114 * s, 133 * s, "MULTIPLAYER", col, s);
@@ -1320,10 +1411,9 @@ static void trigger_resume(void) {
 
 static void toggle_host_rules(void) {
     if (!is_host) return;
-    uint32_t all = 0;
-    for (int i = 0; i < rule_count; i++) all |= rule_list[i].bit;
-    lobby_rules = lobby_rules ? 0 : all;
+    lobby_rules = lobby_rules ? 0 : all_rules_mask();
     tp_rules = lobby_rules;
+    present_ini_set_int("net", "classic", lobby_rules == 0 ? 1 : 0);
     rules_save(present_ini());
     host_broadcast_state();
 }
