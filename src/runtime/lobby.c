@@ -1084,11 +1084,11 @@ static int in_rect(int x, int y, rect_t r) {
 }
 
 static void draw_field(uint32_t* px, rect_t r, const char* label, const char* val, int focused) {
-    draw_menu_text(px, 320, 200, r.x, r.y - 7, label, focused ? COL_TEXT_HOT : COL_TEXT_DIM, 1);
+    draw_menu_text(px, 320, 200, r.x, r.y - 7, label, focused ? COL_WHITE : COL_TEXT_DIM, 1);
     fill_rect(px, 320, 200, r.x, r.y, r.w, r.h, COL_PANEL_IN);
     frame_rect(px, 320, 200, r.x, r.y, r.w, r.h,
-               focused ? COL_TEXT_HOT : COL_PANEL_LO,
-               focused ? COL_TEXT_HOT : COL_PANEL_HI);
+               focused ? COL_WHITE : COL_PANEL_LO,
+               focused ? COL_WHITE : COL_PANEL_HI);
     draw_menu_text(px, 320, 200, r.x + 3, r.y + 3, val, COL_WHITE, 1);
     if (focused && ((GetTickCount() / 400) & 1)) {
         int cx = r.x + 4 + menu_text_width(val, 1);
@@ -1101,7 +1101,7 @@ static void draw_button(uint32_t* px, rect_t r, const char* label, int hot, int 
     uint32_t fg = disabled ? COL_TEXT_DIS : (hot ? COL_WHITE : COL_TEXT_BTN);
     fill_rect(px, 320, 200, r.x, r.y, r.w, r.h, bg);
     frame_rect(px, 320, 200, r.x, r.y, r.w, r.h,
-               hot && !disabled ? COL_TEXT_HOT : COL_PANEL_HI,
+               hot && !disabled ? COL_WHITE : COL_PANEL_HI,
                COL_PANEL_LO);
     draw_menu_text_center(px, 320, 200, r.x + r.w / 2, r.y + (r.h - 5) / 2, label, fg, hot && !disabled);
 }
@@ -1174,7 +1174,7 @@ void lobby_draw(uint32_t* px, int* w, int* h) {
         for (int i = 0; i < 4; i++) {
             int dis = (i == 2 && !last);
             int hot = !dis && (hov >= 0 ? hov == i : sel == i);
-            uint32_t col = dis ? COL_TEXT_DIS : (hot ? COL_TEXT_HOT : COL_TEXT_DIM);
+            uint32_t col = dis ? COL_TEXT_DIS : (hot ? COL_WHITE : COL_TEXT_DIM);
             draw_menu_text(px, 320, 200, r_menu_item[i].x,      r_menu_item[i].y + 2, keys[i], col, 1);
             draw_menu_text(px, 320, 200, r_menu_item[i].x + 24, r_menu_item[i].y + 2, labels[i], col, 1);
         }
@@ -1204,7 +1204,7 @@ void lobby_draw(uint32_t* px, int* w, int* h) {
                 if (i < n_lan_games) {
                     int hot = !dialing && in_rect(mx, my, r);
                     fill_rect(px, 320, 200, r.x, r.y, r.w, r.h, hot ? COL_PANEL_HOT : COL_PANEL_ACT);
-                    frame_rect(px, 320, 200, r.x, r.y, r.w, r.h, hot ? COL_TEXT_HOT : COL_PANEL_HI, COL_PANEL_LO);
+                    frame_rect(px, 320, 200, r.x, r.y, r.w, r.h, hot ? COL_WHITE : COL_PANEL_HI, COL_PANEL_LO);
                     char line[64];
                     snprintf(line, sizeof line, "%-8.8s %s:%u", lan_games[i].host_name, lan_games[i].ip, lan_games[i].port);
                     line[25] = 0;
@@ -1344,6 +1344,32 @@ static int is_original_main_menu(const uint32_t* px, int w, int h, int* out_scal
     return 1;
 }
 
+/* Draw chunky main-menu text only onto olive panel pixels so Theme Park's own
+ * mouse hand cursor (already composited into px) always stays in front of F7. */
+static void draw_menu_text_under_cursor(uint32_t* px, int w, int h, int x, int y, const char* str, uint32_t c, int s) {
+    for (; *str; str++) {
+        char ch = *str;
+        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
+        int adv = 4;
+        for (size_t i = 0; i < sizeof(tp_menu_glyphs) / sizeof(tp_menu_glyphs[0]); i++) {
+            if (tp_menu_glyphs[i].ch != ch) continue;
+            int gw = tp_menu_glyphs[i].gw;
+            for (int r = 0; r < 5; r++)
+                for (int b = 0; b < gw; b++)
+                    if (tp_menu_glyphs[i].rows[r] & (1 << (gw - 1 - b)))
+                        for (int dy = 0; dy < s; dy++)
+                            for (int dx = 0; dx < s; dx++) {
+                                int xx = x + b * s + dx, yy = y + r * s + dy;
+                                if (xx >= 0 && xx < w && yy >= 0 && yy < h && rgb_olive(px[yy * w + xx]))
+                                    px[yy * w + xx] = c;
+                            }
+            adv = gw + 1;
+            break;
+        }
+        x += adv * s;
+    }
+}
+
 void lobby_overlay_main_menu(uint32_t* px, int w, int h) {
     if (net_n) { main_menu_visible = 0; main_menu_hover = 0; return; }
     int s = 1;
@@ -1354,11 +1380,11 @@ void lobby_overlay_main_menu(uint32_t* px, int w, int h) {
     int gy = (int)(*(uint16_t*)dos32_mem(0x4AECAE)) / 2;
     capture_menu_bg(px, w, s, gx, gy);
     main_menu_hover = (gx >= 86 && gx <= 232 && gy >= 131 && gy <= 139);
-    /* Exact Bullfrog main-menu colors: normal olive-green, hovered emerald green. */
-    uint32_t col = main_menu_hover ? COL_TEXT_HOT : COL_TEXT_DIM;
+    /* Exact Bullfrog main-menu colors: normal olive-green, hovered white. */
+    uint32_t col = main_menu_hover ? COL_WHITE : COL_TEXT_DIM;
     /* Align directly under F1..F6 (key at x=90, label at x=114, 8px below F6 at y=125). */
-    draw_menu_text(px, w, h, 90 * s, 133 * s, "F7", col, s);
-    draw_menu_text(px, w, h, 114 * s, 133 * s, "MULTIPLAYER", col, s);
+    draw_menu_text_under_cursor(px, w, h, 90 * s, 133 * s, "F7", col, s);
+    draw_menu_text_under_cursor(px, w, h, 114 * s, 133 * s, "MULTIPLAYER", col, s);
 }
 
 /* ---- input handling (set-1 scancodes + relative mouse) --------------------- */
