@@ -19,4 +19,3 @@ jobs:
     with:
       launcher-ref: v0.6.0
       name: ThemePark-Recomp-Installer
-      platforms: windows linux
