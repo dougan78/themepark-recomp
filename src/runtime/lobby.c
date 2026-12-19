@@ -377,6 +377,12 @@ static void poll_lan_discover(void) {
     }
 }
 
+static uint32_t all_rules_mask(void) {
+    uint32_t all = 0;
+    for (int i = 0; i < rule_count; i++) all |= rule_list[i].bit;
+    return all;
+}
+
 static int start_hosting(void) {
     net_init_once();
     lobby_net_reset();
@@ -417,7 +423,8 @@ static int start_hosting(void) {
     is_host = 1;
     my_slot = 0;
     my_ready = 1;
-    lobby_rules = tp_rules;
+    /* Default multiplayer lobbies to Modern (all on) unless Classic was chosen. */
+    lobby_rules = tp_rules ? tp_rules : (present_ini_int("net", "classic", 0) ? 0u : all_rules_mask());
     slot_present[0] = 1;
     slot_ready[0] = 1;
     snprintf(slot_name[0], sizeof slot_name[0], "%s", player_name[0] ? player_name : "PLAYER 1");
@@ -1423,10 +1430,9 @@ static void trigger_resume(void) {
 
 static void toggle_host_rules(void) {
     if (!is_host) return;
-    uint32_t all = 0;
-    for (int i = 0; i < rule_count; i++) all |= rule_list[i].bit;
-    lobby_rules = lobby_rules ? 0 : all;
+    lobby_rules = lobby_rules ? 0 : all_rules_mask();
     tp_rules = lobby_rules;
+    present_ini_set_int("net", "classic", lobby_rules == 0 ? 1 : 0);
     rules_save(present_ini());
     host_broadcast_state();
 }
