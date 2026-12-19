@@ -264,8 +264,8 @@ static int test_lan_discovery(int port) {
         for (int t = 0; t < 200; t++) {
             lobby_tick();
             if (t == 75) {
-                /* Move cursor from default (160, 48) to (100, 114) and click row 0. */
-                lobby_mouse_move(100 - 160, 114 - 48, 0);
+                /* Move cursor from default (160, 136) to (100, 118) and click row 0. */
+                lobby_mouse_move(100 - 160, 118 - 136, 0);
                 lobby_mouse_move(0, 0, 1);
                 lobby_mouse_move(0, 0, 0);
             }
