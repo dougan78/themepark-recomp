@@ -1344,33 +1344,10 @@ static int is_original_main_menu(const uint32_t* px, int w, int h, int* out_scal
     return 1;
 }
 
-static void draw_banner_text(uint32_t* px, int w, int h, int cx, int y, const char* str, uint32_t c, int s) {
-    int tw = menu_text_width(str, s);
-    int x = cx - tw / 2;
-    draw_menu_text(px, w, h, x + s, y + s, str, COL_SHADOW, s);
-    draw_menu_text(px, w, h, x,     y,     str, c, s);
-}
-
 void lobby_overlay_main_menu(uint32_t* px, int w, int h) {
+    if (net_n) { main_menu_visible = 0; main_menu_hover = 0; return; }
     int s = 1;
     main_menu_visible = is_original_main_menu(px, w, h, &s);
-    if (net_n) {
-        main_menu_hover = 0;
-        int bs = (w >= 640) ? 2 : 1;
-        char msg[48];
-        if (main_menu_visible) {
-            snprintf(msg, sizeof msg, "MP P%d/%d - PICK F1 TO START", net_me + 1, net_n);
-            draw_banner_text(px, w, h, 161 * s, 136 * s, msg, COL_YELLOW, s);
-        } else {
-            uint16_t st = *(uint16_t*)dos32_mem(0x4C6652);
-            if (st == 0x66 || st == 0x50) {
-                snprintf(msg, sizeof msg, "MULTIPLAYER P%d/%d CONNECTED", net_me + 1, net_n);
-                fill_rect(px, w, h, 0, 0, w, 10 * bs, COL_PANEL_IN);
-                draw_banner_text(px, w, h, w / 2, 2 * bs, msg, COL_YELLOW, bs);
-            }
-        }
-        return;
-    }
     if (!main_menu_visible) { main_menu_hover = 0; return; }
     /* Theme Park keeps menu mouse coordinates in 640x400 units even in 320x200. */
     int gx = (int)(*(uint16_t*)dos32_mem(0x4AECAC)) / 2;
